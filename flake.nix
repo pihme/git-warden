@@ -10,7 +10,7 @@
   # and the hosts agree on versions. The guards never fetch them at runtime.
   description = "Git Warden: Push Guard and Backup Guard between AI agents and their Git remote";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { self, nixpkgs }:
