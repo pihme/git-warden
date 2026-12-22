@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/pihme/git-warden/internal/config"
@@ -92,6 +93,52 @@ type leak struct {
 
 const leakExit = 99
 
+var (
+	commitsScanned = regexp.MustCompile("\\b(\\d+) commits scanned")
+	fullOID        = regexp.MustCompile("^([0-9a-f]{40}|[0-9a-f]{64})$")
+	zeroBytes      = regexp.MustCompile("\\bscanned ~0 bytes\\b")
+)
+
+// gitLogConfig pins the git settings that change the "git log -p" output
+// gitleaks parses, so repo, global or system config cannot hide commits or
+// shorten their IDs (#85).
+var gitLogConfig = [][2]string{
+	{"format.pretty", "medium"},
+	{"log.abbrevCommit", "false"},
+	{"log.showSignature", "false"},
+	{"log.decorate", "false"},
+	{"color.ui", "false"},
+	{"color.diff", "false"},
+	{"diff.noprefix", "false"},
+	{"diff.mnemonicPrefix", "false"},
+	{"diff.relative", "false"},
+}
+
+// pinGitLogConfig returns env (nil: the process environment) with
+// gitLogConfig appended as GIT_CONFIG_KEY_n/VALUE_n after the entries env
+// already carries, so those are kept.
+func pinGitLogConfig(env []string) []string {
+	if env == nil {
+		env = os.Environ()
+	}
+	out := make([]string, 0, len(env)+2*len(gitLogConfig)+1)
+	n := 0
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
+			n = 0
+			if c, err := strconv.Atoi(v); err == nil && c > 0 {
+				n = c
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	for i, kv := range gitLogConfig {
+		out = append(out, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n+i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n+i, kv[1]))
+	}
+	return append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(gitLogConfig)))
+}
+
 var gitleaksError = regexp.MustCompile(`(?m)^\S*\s*(ERR|FTL|FATAL|ERROR)\b`)
 
 func (e *eval) secretRule(s *Scanner) error {
@@ -131,7 +178,7 @@ func (e *eval) secretRule(s *Scanner) error {
 		"--log-level", "info", "-f", "json", "-r", report.Name(),
 		"--exit-code", fmt.Sprint(leakExit), s.RepoDir)
 	cmd.Dir = s.RepoDir
-	cmd.Env = s.Env
+	cmd.Env = pinGitLogConfig(s.Env)
 	// Its output is evaluated, so above 1 MiB per stream it fails closed
 	// rather than being read cut short (REQ-PG-050).
 	stdout, stderr, runErr := gitx.RunBounded(cmd, "secret scanner")
@@ -159,6 +206,12 @@ func (e *eval) secretRule(s *Scanner) error {
 	if !strings.Contains(out.String(), "commits scanned") {
 		return fmt.Errorf("secret scanner did not report a scan: %s", firstLine(out.String()))
 	}
+	// Content was read but no commit was recognised: gitleaks did not
+	// understand the git log output (#85). Pushes of only empty commits scan
+	// "~0 bytes" and stay allowed.
+	if m := commitsScanned.FindStringSubmatch(out.String()); m != nil && m[1] == "0" && !zeroBytes.MatchString(out.String()) {
+		return fmt.Errorf("secret scanner read content but scanned 0 commits: %s", firstLine(out.String()))
+	}
 	data, err := readBounded(report.Name())
 	if err != nil {
 		return fmt.Errorf("secret scanner report: %w", err)
@@ -171,6 +224,13 @@ func (e *eval) secretRule(s *Scanner) error {
 	}
 	if code == leakExit && len(leaks) == 0 {
 		return errors.New("secret scanner reported leaks but the report is empty")
+	}
+	for _, l := range leaks {
+		// A short or missing commit ID breaks ref attribution and
+		// gitleaksignore fingerprints silently (#85).
+		if !fullOID.MatchString(l.Commit) {
+			return fmt.Errorf("secret scanner reported a leak without a full commit ID: %q", l.Commit)
+		}
 	}
 	for _, l := range leaks {
 		e.check("CONTENT-SECRET", l.File, true, Finding{Ref: e.refOf(l.Commit), Path: l.File, Line: l.StartLine,
