@@ -1,0 +1,12 @@
+-- Loop invariants and termination measures for warden_core.
+
+from RattleGenerated.Prelude use ThisTarget, ⊤, length, ◌-◌
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.warden_core.crate.given use ref_rules-starts_with_bytes-given
+
+abbrev pub ref_rules-starts_with_bytes {𝓁} : ref_rules-starts_with_bytes-given {𝓁, _}
+ref_rules-starts_with_bytes = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.prefix - now.i;
+}

@@ -1,0 +1,134 @@
+//! Push Guard content and file-mode rules (REQ-PG-016..018, REQ-PG-021..023).
+
+use crate::verdict::Color;
+
+/// File mode classification for MODE-EXEC, MODE-SYMLINK, MODE-SUBMODULE.
+/// Modes are encoded as octal-equivalent integers (0o100644, 0o100755, 0o120000, 0o160000).
+pub const MODE_REGULAR: u32 = 0o100644;
+pub const MODE_EXEC: u32 = 0o100755;
+pub const MODE_SYMLINK: u32 = 0o120000;
+pub const MODE_SUBMODULE: u32 = 0o160000;
+
+/// Evaluate file mode rules (REQ-PG-016 MODE-EXEC, REQ-PG-017 MODE-SYMLINK, REQ-PG-018 MODE-SUBMODULE).
+/// Deleted files (`is_deleted == true`) do not fire mode rules.
+/// MODE-EXEC only fires when a file *becomes* executable (`old_mode != 0o100755 && new_mode == 0o100755`).
+#[total]
+pub fn evaluate_mode_change(old_mode: u32, new_mode: u32, is_deleted: bool) -> Color
+    ensures deleted_green { is_deleted ≡ true → result ≡ types.Green }
+    ensures new_exec_yellow {
+        is_deleted ≡ false →
+        new_mode ≡ types.content_rules-MODE_EXEC →
+        old_mode ≢ types.content_rules-MODE_EXEC →
+        result ≡ types.Yellow
+    }
+    ensures already_exec_green {
+        is_deleted ≡ false →
+        new_mode ≡ types.content_rules-MODE_EXEC →
+        old_mode ≡ types.content_rules-MODE_EXEC →
+        result ≡ types.Green
+    }
+    ensures symlink_yellow {
+        is_deleted ≡ false →
+        new_mode ≡ types.content_rules-MODE_SYMLINK →
+        result ≡ types.Yellow
+    }
+    ensures submodule_yellow {
+        is_deleted ≡ false →
+        new_mode ≡ types.content_rules-MODE_SUBMODULE →
+        result ≡ types.Yellow
+    }
+{
+    if is_deleted {
+        Color::Green
+    } else if new_mode == MODE_EXEC {
+        if old_mode != MODE_EXEC {
+            Color::Yellow
+        } else {
+            Color::Green
+        }
+    } else if new_mode == MODE_SYMLINK || new_mode == MODE_SUBMODULE {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+/// REQ-PG-021 (CONTENT-INVISIBLE):
+/// Reports whether Unicode codepoint `cp` is a BiDi control (Trojan Source),
+/// zero-width character, BOM, or Unicode tag character.
+/// Matches `invisible(r rune)` in `internal/rules/rules.go`:
+/// - U+202A..=U+202E (LRE, RLE, PDF, LRO, RLO)
+/// - U+2066..=U+2069 (LRI, RLI, FSI, PDI)
+/// - U+200B..=U+200D (ZWSP, ZWNJ, ZWJ), U+2060 (WJ), U+FEFF (BOM)
+/// - U+E0000..=U+E007F (Tags block)
+#[total]
+pub fn is_invisible_codepoint(cp: u32) -> bool
+    ensures { result ≡ specs.is_invisible_cp cp }
+{
+    (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2066 && cp <= 0x2069)
+        || (cp >= 0x200B && cp <= 0x200D)
+        || cp == 0x2060
+        || cp == 0xFEFF
+        || (cp >= 0xE0000 && cp <= 0xE007F)
+}
+
+/// REQ-PG-021: Leading UTF-8 BOM (U+FEFF) at line 1, byte offset 0 is permitted;
+/// every other invisible/BiDi/tag codepoint fires Red.
+#[total]
+pub fn check_invisible_char(cp: u32, line_no: u64, byte_offset: u64) -> Color
+    ensures leading_bom_ok { cp ≡ 0xFEFF → line_no ≡ 1 → byte_offset ≡ 0 → result ≡ types.Green }
+    ensures rlo_always_red { cp ≡ 0x202E → result ≡ types.Red }
+{
+    if is_invisible_codepoint(cp) {
+        if cp == 0xFEFF && line_no == 1 && byte_offset == 0 {
+            Color::Green
+        } else {
+            Color::Red
+        }
+    } else {
+        Color::Green
+    }
+}
+
+/// Whether a byte belongs to the base64 / base64url alphabet (used by CONTENT-BLOB).
+#[total]
+pub fn is_base64_byte(b: u8) -> bool
+    ensures { result ≡ specs.is_base64_byte b }
+{
+    (b >= b'0' && b <= b'9')
+        || (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || b == b'+'
+        || b == b'/'
+        || b == b'-'
+        || b == b'_'
+        || b == b'='
+}
+
+/// REQ-PG-023 (CONTENT-BLOB): Check longest hex/base64 run lengths against configured limits.
+/// Note: hex is checked first, matching `longLiteral` in `internal/rules/rules.go`.
+#[total]
+pub fn check_blob_runs(max_hex: u64, max_b64: u64, min_hex: u64, min_b64: u64) -> Color
+    ensures hex_fires { 0 < min_hex → min_hex ≤ max_hex → result ≡ types.Yellow }
+    ensures b64_fires { 0 < min_b64 → min_b64 ≤ max_b64 → result ≡ types.Yellow }
+{
+    if min_hex > 0 && max_hex >= min_hex {
+        Color::Yellow
+    } else if min_b64 > 0 && max_b64 >= min_b64 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+/// REQ-PG-022 (CONTENT-BINARY): Returns `true` if `bytes` contains any NUL byte (0x00).
+#[total]
+pub fn contains_nul_byte(bytes: &[u8]) -> bool {
+    for &b in bytes {
+        if b == 0 {
+            return true;
+        }
+    }
+    false
+}

@@ -1,0 +1,13 @@
+#![targets("x86_64-linux")]
+
+//! Formally verified security-critical decision core for git-warden
+//! (Push Guard and Backup Guard), depending only on Rattle's `core`.
+//!
+//! All functions in this crate are `#[total]` (termination + panic-freedom +
+//! memory-safety proved) and verified against AnTT contracts in `specs/Lib.antt`.
+
+pub mod verdict;
+pub mod ref_rules;
+pub mod content_rules;
+pub mod limits_rules;
+pub mod backup_rules;

@@ -1,0 +1,44 @@
+-- Formal specifications for git-warden's verified Rattle core (warden_core).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, false, true, ℕ, ℤ, ⊤, cond, eqb, leb, ltb, not, pos, refl,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌
+from Rattle.warden_core.types use
+    verdict-Color, Green, Yellow, Red
+
+abbrev pub color_rank : verdict-Color → ℕ
+color_rank Green = 0
+color_rank Yellow = 1
+color_rank Red = 2
+
+abbrev pub combine_color : verdict-Color → verdict-Color → verdict-Color
+combine_color Red _ = Red
+combine_color Yellow Red = Red
+combine_color Yellow Yellow = Yellow
+combine_color Yellow Green = Yellow
+combine_color Green b = b
+
+abbrev pub is_hex_byte : ℕ → Bool
+is_hex_byte b =
+    (leb 48 b && leb b 57) || (leb 97 b && leb b 102) || (leb 65 b && leb b 70)
+
+abbrev pub is_base64_byte : ℕ → Bool
+is_base64_byte b =
+    (leb 48 b && leb b 57)
+    || (leb 97 b && leb b 122)
+    || (leb 65 b && leb b 90)
+    || eqb b 43
+    || eqb b 47
+    || eqb b 45
+    || eqb b 95
+    || eqb b 61
+
+abbrev pub is_invisible_cp : ℕ → Bool
+is_invisible_cp cp =
+    (leb 8234 cp && leb cp 8238)
+    || (leb 8294 cp && leb cp 8297)
+    || (leb 8203 cp && leb cp 8205)
+    || eqb cp 8288
+    || eqb cp 65279
+    || (leb 917504 cp && leb cp 917631)

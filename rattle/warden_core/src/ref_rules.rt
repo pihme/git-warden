@@ -1,0 +1,169 @@
+//! Push Guard ref rules (REQ-PG-006 through REQ-PG-011) and OID validation.
+
+use crate::verdict::Color;
+
+/// Classification of a single ref update in a push.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RefAction {
+    Noop,
+    CreateBranch,
+    CreateTag,
+    FastForward,
+    NonFastForward,
+    DeleteRef,
+    MoveTag,
+    InvalidNamespace,
+}
+
+/// Evaluate a classified RefAction against default Push Guard ref rules:
+/// - REQ-PG-006 REF-DELETE: red
+/// - REQ-PG-007 REF-NON-FF: red
+/// - REQ-PG-008 REF-TAG-MOVE: red
+/// - REQ-PG-009 REF-TAG-NEW: yellow
+/// - REQ-PG-010 REF-NAMESPACE: red
+#[total]
+pub fn evaluate_ref_action(action: RefAction) -> Color
+    ensures delete_red { action ≡ types.DeleteRef → result ≡ types.Red }
+    ensures non_ff_red { action ≡ types.NonFastForward → result ≡ types.Red }
+    ensures tag_move_red { action ≡ types.MoveTag → result ≡ types.Red }
+    ensures namespace_red { action ≡ types.InvalidNamespace → result ≡ types.Red }
+    ensures tag_new_yellow { action ≡ types.CreateTag → result ≡ types.Yellow }
+    ensures ff_green { action ≡ types.FastForward → result ≡ types.Green }
+{
+    match action {
+        RefAction::Noop => Color::Green,
+        RefAction::CreateBranch => Color::Green,
+        RefAction::FastForward => Color::Green,
+        RefAction::CreateTag => Color::Yellow,
+        RefAction::NonFastForward => Color::Red,
+        RefAction::DeleteRef => Color::Red,
+        RefAction::MoveTag => Color::Red,
+        RefAction::InvalidNamespace => Color::Red,
+    }
+}
+
+/// REQ-PG-011 (REF-COUNT): Fires Red if the number of pushed refs exceeds max_refs.
+#[total]
+pub fn check_ref_count(ref_count: u64, max_refs: u64) -> Color
+    ensures over_limit { max_refs < ref_count → result ≡ types.Red }
+    ensures within_limit { ref_count ≤ max_refs → result ≡ types.Green }
+{
+    if ref_count > max_refs {
+        Color::Red
+    } else {
+        Color::Green
+    }
+}
+
+/// Whether a single byte is an ASCII lowercase or uppercase hex digit.
+#[total]
+pub fn is_hex_byte(b: u8) -> bool
+    ensures { result ≡ specs.is_hex_byte b }
+{
+    (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+/// Whether an OID byte length is valid for SHA-1 (40) or SHA-256 (64).
+#[total]
+pub fn is_valid_oid_len(len: usize) -> bool
+    ensures { result ≡ true → (len ≡ 40) ⊎ (len ≡ 64) }
+    ensures { len ≡ 40 → result ≡ true }
+    ensures { len ≡ 64 → result ≡ true }
+{
+    len == 40 || len == 64
+}
+
+/// REQ-PG-005: Check whether an approval prefix match count is unambiguous.
+/// Returns:
+/// - 0: no matching rejected SHA
+/// - 1: unique match (approval allowed)
+/// - 2: ambiguous (>1 distinct rejected SHAs match; must refuse and ask for more digits)
+#[total]
+pub fn classify_prefix_matches(distinct_matches: u64) -> u8
+    ensures zero_none { distinct_matches ≡ 0 → result ≡ 0 }
+    ensures one_unique { distinct_matches ≡ 1 → result ≡ 1 }
+    ensures many_ambiguous { 1 < distinct_matches → result ≡ 2 }
+{
+    if distinct_matches == 0 {
+        0
+    } else if distinct_matches == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Check whether every byte in `bytes` is an ASCII hex digit.
+#[total]
+pub fn is_all_hex(bytes: &[u8]) -> bool {
+    for &b in bytes {
+        if !is_hex_byte(b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check whether `bytes` is a valid Git OID (40 or 64 hex chars).
+#[total]
+pub fn is_valid_oid(bytes: &[u8]) -> bool
+    ensures valid_len { result ≡ true → (length bytes.now ≡ 40) ⊎ (length bytes.now ≡ 64) }
+{
+    is_valid_oid_len(bytes.len()) && is_all_hex(bytes)
+}
+
+/// Check whether `bytes` is an all-zero Git OID (40 or 64 ASCII '0' chars),
+/// which represents ref creation (old_oid) or ref deletion (new_oid).
+#[total]
+pub fn is_zero_oid(bytes: &[u8]) -> bool
+    ensures valid_len { result ≡ true → (length bytes.now ≡ 40) ⊎ (length bytes.now ≡ 64) }
+{
+    if !is_valid_oid_len(bytes.len()) {
+        return false;
+    }
+    for &b in bytes {
+        if b != b'0' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Helper: check whether `bytes` starts with `prefix`.
+/// Proved total via explicit termination measure in `proofs/Invariants.antt`.
+#[total]
+pub fn starts_with_bytes(bytes: &[u8], prefix: &[u8]) -> bool
+    ensures len_ge { result ≡ true → length prefix.now ≤ length bytes.now }
+{
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// REQ-PG-010 (REF-NAMESPACE):
+/// Returns `true` iff `ref_name` is strictly under `refs/heads/` or `refs/tags/`
+/// with a non-empty suffix and no ASCII control bytes.
+#[total]
+pub fn is_allowed_ref_namespace(ref_name: &[u8]) -> bool
+    ensures min_len { result ≡ true → 11 ≤ length ref_name.now }
+{
+    let is_head = ref_name.len() > 11 && starts_with_bytes(ref_name, b"refs/heads/");
+    let is_tag = ref_name.len() > 10 && starts_with_bytes(ref_name, b"refs/tags/");
+    if !is_head && !is_tag {
+        return false;
+    }
+    for &b in ref_name {
+        if b < 0x20 || b == 0x7F {
+            return false;
+        }
+    }
+    true
+}

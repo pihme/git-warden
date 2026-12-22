@@ -1,0 +1,160 @@
+//! Push Guard verdict lattice, fail-closed admission, red-message masking,
+//! and forwarding lease safety (REQ-PG-001 through REQ-PG-005).
+
+/// Severity color ordered as Green (0) < Yellow (1) < Red (2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    Green,
+    Yellow,
+    Red,
+}
+
+/// Forwarding mode permitted for a single ref update (REQ-PG-003).
+/// Note: plain `--force` is unrepresentable by construction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ForwardMode {
+    Reject,
+    FastForwardOnly,
+    ForceWithLeaseCurrent,
+    ForceWithLeaseApproved,
+}
+
+/// Numeric rank of a Color: Green = 0, Yellow = 1, Red = 2.
+#[total]
+pub fn color_rank(c: Color) -> u8
+    ensures { result ≡ specs.color_rank c }
+{
+    match c {
+        Color::Green => 0,
+        Color::Yellow => 1,
+        Color::Red => 2,
+    }
+}
+
+/// Combine two Colors taking the more severe one (monotonic lattice join).
+/// Red dominates everything; Yellow dominates Green; Green + Green = Green.
+#[total]
+pub fn combine_color(a: Color, b: Color) -> Color
+    ensures { result ≡ specs.combine_color a b }
+    ensures red_absorbs_left { a ≡ types.Red → result ≡ types.Red }
+    ensures red_absorbs_right { b ≡ types.Red → result ≡ types.Red }
+    ensures green_only_if_both { result ≡ types.Green → a ≡ types.Green × b ≡ types.Green }
+{
+    match a {
+        Color::Red => Color::Red,
+        Color::Yellow => match b {
+            Color::Red => Color::Red,
+            Color::Yellow => Color::Yellow,
+            Color::Green => Color::Yellow,
+        },
+        Color::Green => b,
+    }
+}
+
+/// Fail-closed verdict decision (REQ-PG-001, REQ-PG-004):
+/// If any rule errored, timed out, or failed to read input (`had_error == true`),
+/// the verdict is unconditionally Red.
+#[total]
+pub fn decide_verdict(worst_finding: Color, had_error: bool) -> Color
+    ensures fail_closed { had_error ≡ true → result ≡ types.Red }
+    ensures no_error { had_error ≡ false → result ≡ worst_finding }
+{
+    if had_error {
+        Color::Red
+    } else {
+        worst_finding
+    }
+}
+
+/// REQ-PG-003: Only a Green verdict may forward a push to the remote.
+#[total]
+pub fn may_forward(verdict: Color) -> bool
+    ensures { result ≡ true → verdict ≡ types.Green }
+    ensures { verdict ≡ types.Green → result ≡ true }
+{
+    match verdict {
+        Color::Green => true,
+        Color::Yellow => false,
+        Color::Red => false,
+    }
+}
+
+/// REQ-PG-001 & REQ-PG-002: Whether rule details may be shown to the pushing agent.
+/// Rule details are ONLY disclosed for Yellow; Red must NEVER leak rule names.
+#[total]
+pub fn may_disclose_rule_to_agent(verdict: Color) -> bool
+    ensures red_never_leaks { verdict ≡ types.Red → result ≡ false }
+    ensures yellow_explains { verdict ≡ types.Yellow → result ≡ true }
+{
+    match verdict {
+        Color::Yellow => true,
+        Color::Green => false,
+        Color::Red => false,
+    }
+}
+
+/// REQ-PG-001 & REQ-PG-002: Whether the human owner should be notified.
+/// Only Red alerts the owner; Yellow never wakes a human.
+#[total]
+pub fn should_notify_human(verdict: Color) -> bool
+    ensures yellow_no_human { verdict ≡ types.Yellow → result ≡ false }
+    ensures red_notifies { verdict ≡ types.Red → result ≡ true }
+{
+    match verdict {
+        Color::Red => true,
+        Color::Yellow => false,
+        Color::Green => false,
+    }
+}
+
+/// REQ-PG-003: Determine safe forwarding mode for a ref update.
+/// - Non-Green verdict -> Reject
+/// - Non-destructive update (create / fast-forward) -> FastForwardOnly
+/// - Destructive update (delete / non-ff / tag move):
+///     - If human-approved AND remote tip still matches approved old OID -> ForceWithLeaseApproved
+///     - If human-approved AND remote tip moved -> Reject ("Remote moved since approval")
+///     - If allow-listed -> ForceWithLeaseCurrent
+///     - Otherwise -> Reject
+#[total]
+pub fn select_forward_mode(
+    verdict: Color,
+    is_destructive: bool,
+    human_approved: bool,
+    lease_matches: bool,
+    allow_listed: bool,
+) -> ForwardMode
+    ensures non_green_rejects { verdict ≢ types.Green → result ≡ types.Reject }
+    ensures moved_lease_rejects {
+        verdict ≡ types.Green →
+        is_destructive ≡ true →
+        human_approved ≡ true →
+        lease_matches ≡ false →
+        result ≡ types.Reject
+    }
+    ensures unapproved_destructive_rejects {
+        is_destructive ≡ true →
+        human_approved ≡ false →
+        allow_listed ≡ false →
+        result ≡ types.Reject
+    }
+{
+    match verdict {
+        Color::Green => {
+            if !is_destructive {
+                ForwardMode::FastForwardOnly
+            } else if human_approved {
+                if lease_matches {
+                    ForwardMode::ForceWithLeaseApproved
+                } else {
+                    ForwardMode::Reject
+                }
+            } else if allow_listed {
+                ForwardMode::ForceWithLeaseCurrent
+            } else {
+                ForwardMode::Reject
+            }
+        }
+        Color::Yellow => ForwardMode::Reject,
+        Color::Red => ForwardMode::Reject,
+    }
+}

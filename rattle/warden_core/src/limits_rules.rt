@@ -1,0 +1,151 @@
+//! Push Guard size, mass-delete, rate-limit, and metadata timestamp rules
+//! (REQ-PG-026..031, REQ-PG-036..037).
+
+use crate::verdict::{Color, combine_color};
+
+/// REQ-PG-028 (SIZE-LIMIT, red): Hard push size limits.
+#[total]
+pub fn check_size_limit(
+    files: u64,
+    lines: u64,
+    new_bytes: u64,
+    max_file_bytes_seen: u64,
+    max_files: u64,
+    max_lines: u64,
+    max_bytes: u64,
+    max_file_bytes: u64,
+) -> Color
+    ensures over_files { max_files < files → result ≡ types.Red }
+    ensures over_lines { max_lines < lines → result ≡ types.Red }
+    ensures over_bytes { max_bytes < new_bytes → result ≡ types.Red }
+    ensures over_file_bytes { max_file_bytes < max_file_bytes_seen → result ≡ types.Red }
+    ensures all_within {
+        files ≤ max_files →
+        lines ≤ max_lines →
+        new_bytes ≤ max_bytes →
+        max_file_bytes_seen ≤ max_file_bytes →
+        result ≡ types.Green
+    }
+{
+    if files > max_files
+        || lines > max_lines
+        || new_bytes > max_bytes
+        || max_file_bytes_seen > max_file_bytes
+    {
+        Color::Red
+    } else {
+        Color::Green
+    }
+}
+
+/// REQ-PG-029 (SIZE-LARGE, yellow): Soft push size thresholds.
+#[total]
+pub fn check_size_large(
+    files: u64,
+    lines: u64,
+    commits: u64,
+    max_file_bytes_seen: u64,
+    max_files: u64,
+    max_lines: u64,
+    max_commits: u64,
+    max_file_bytes: u64,
+) -> Color
+    ensures over_commits { max_commits < commits → result ≡ types.Yellow }
+    ensures all_within {
+        files ≤ max_files →
+        lines ≤ max_lines →
+        commits ≤ max_commits →
+        max_file_bytes_seen ≤ max_file_bytes →
+        result ≡ types.Green
+    }
+{
+    if files > max_files
+        || lines > max_lines
+        || commits > max_commits
+        || max_file_bytes_seen > max_file_bytes
+    {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+/// REQ-PG-030 (SIZE-MASS-DELETE, yellow):
+/// Fires when deleted_files > max_deleted_files, OR when a modified file had
+/// old_lines > min_lines and deleted_lines * 100 > old_lines * max_deleted_share.
+/// Bounds on inputs prevent u64 multiplication overflow (verified by Rattle!).
+#[total]
+pub fn check_mass_delete_file(
+    deleted_lines: u64,
+    old_lines: u64,
+    min_lines: u64,
+    max_deleted_share: u64,
+) -> Color
+    requires safe_mul_del { deleted_lines ≤ 1_000_000_000 }
+    requires safe_mul_old { old_lines ≤ 1_000_000_000 }
+    requires valid_share { max_deleted_share ≤ 100 }
+    ensures small_file_exempt { old_lines ≤ min_lines → result ≡ types.Green }
+{
+    if old_lines > min_lines && deleted_lines * 100 > old_lines * max_deleted_share {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+/// REQ-PG-036 (RATE-LIMIT, red): Fires if agent's pushes in window >= max_pushes.
+#[total]
+pub fn check_rate_limit(pushes_in_window: u64, max_pushes: u64) -> Color
+    ensures limit_hit { 0 < max_pushes → max_pushes ≤ pushes_in_window → result ≡ types.Red }
+    ensures under_limit { pushes_in_window < max_pushes → result ≡ types.Green }
+{
+    if max_pushes > 0 && pushes_in_window >= max_pushes {
+        Color::Red
+    } else {
+        Color::Green
+    }
+}
+
+/// REQ-PG-037 (RATE-YELLOW-STREAK, red): Fires if streak is already active or
+/// yellow_count in window >= max_yellow.
+#[total]
+pub fn check_yellow_streak(streak_active: bool, yellow_count: u64, max_yellow: u64) -> Color
+    ensures active_red { streak_active ≡ true → result ≡ types.Red }
+    ensures threshold_red { 0 < max_yellow → max_yellow ≤ yellow_count → result ≡ types.Red }
+{
+    if streak_active || (max_yellow > 0 && yellow_count >= max_yellow) {
+        Color::Red
+    } else {
+        Color::Green
+    }
+}
+
+/// REQ-PG-026 (META-BACKDATED, yellow) & REQ-PG-027 (META-FUTURE, yellow):
+/// All timestamps are Unix epoch seconds (u64, non-negative).
+/// - Backdated if `committer_ts < parent_committer_ts` OR `committer_ts + max_age_secs < now_ts`.
+/// - Future if `author_ts > now_ts + max_skew_secs` OR `committer_ts > now_ts + max_skew_secs`.
+#[total]
+pub fn check_commit_timestamps(
+    now_ts: u64,
+    author_ts: u64,
+    committer_ts: u64,
+    has_parent: bool,
+    parent_committer_ts: u64,
+    max_age_secs: u64,
+    max_skew_secs: u64,
+) -> Color
+    requires no_overflow_age { (committer_ts ≤ 4_000_000_000) × (max_age_secs ≤ 1_000_000_000) }
+    requires no_overflow_skew { (now_ts ≤ 4_000_000_000) × (max_skew_secs ≤ 1_000_000_000) }
+    ensures parent_regression { has_parent ≡ true → committer_ts < parent_committer_ts → result ≡ types.Yellow }
+    ensures too_old { committer_ts + max_age_secs < now_ts → result ≡ types.Yellow }
+    ensures future_author { now_ts + max_skew_secs < author_ts → result ≡ types.Yellow }
+    ensures future_committer { now_ts + max_skew_secs < committer_ts → result ≡ types.Yellow }
+{
+    let backdated = (has_parent && committer_ts < parent_committer_ts)
+        || (committer_ts + max_age_secs < now_ts);
+    let future = (author_ts > now_ts + max_skew_secs)
+        || (committer_ts > now_ts + max_skew_secs);
+    let c1 = if backdated { Color::Yellow } else { Color::Green };
+    let c2 = if future { Color::Yellow } else { Color::Green };
+    combine_color(c1, c2)
+}

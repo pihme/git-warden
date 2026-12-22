@@ -1,0 +1,127 @@
+//! Backup Guard verified safety checks (git version, everref version & exit codes,
+//! credential permissions, and fail-closed backup status).
+
+/// Minimum supported git version (matches `internal/gitx/version.go`: 2.42).
+pub const GIT_MIN_MAJOR: u32 = 2;
+pub const GIT_MIN_MINOR: u32 = 42;
+
+/// Documented `git-everref` exit codes (`internal/backupguard/everref.go`).
+pub const EVERREF_OK: i32 = 0;
+pub const EVERREF_REF_ERROR: i32 = 1;
+pub const EVERREF_USAGE: i32 = 2;
+
+/// Outcome of a Backup Guard run step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BackupStatus {
+    BackupOk,
+    RefError,
+    UsageError,
+    UnknownFailure,
+}
+
+/// Check that git major.minor meets Git Warden's minimum version (2.42).
+#[total]
+pub fn is_git_version_supported(major: u32, minor: u32) -> bool
+    ensures too_old_major { major < 2 → result ≡ false }
+    ensures exact_min_ok { major ≡ 2 → 42 ≤ minor → result ≡ true }
+    ensures exact_min_old { major ≡ 2 → minor < 42 → result ≡ false }
+    ensures newer_major_ok { 2 < major → result ≡ true }
+{
+    major > GIT_MIN_MAJOR || (major == GIT_MIN_MAJOR && minor >= GIT_MIN_MINOR)
+}
+
+/// Check whether `git-everref` version satisfies `everref.version` (fail-closed).
+/// Matches `FindEverref` in `internal/backupguard/everref.go`:
+/// - A source build (`got_is_dev`) is refused unless `want_is_dev` is true.
+/// - If `want_is_dev` is true, only a dev build satisfies it.
+/// - Otherwise major versions must match exactly.
+#[total]
+pub fn is_everref_version_compatible(
+    got_major: u32,
+    got_is_dev: bool,
+    want_major: u32,
+    want_is_dev: bool,
+) -> bool
+    ensures dev_refused_by_release { got_is_dev ≡ true → want_is_dev ≡ false → result ≡ false }
+    ensures release_refused_by_dev { got_is_dev ≡ false → want_is_dev ≡ true → result ≡ false }
+    ensures dev_matches_dev { got_is_dev ≡ true → want_is_dev ≡ true → result ≡ true }
+    ensures major_must_match {
+        got_is_dev ≡ false →
+        want_is_dev ≡ false →
+        result ≡ true →
+        got_major ≡ want_major
+    }
+{
+    if want_is_dev {
+        got_is_dev
+    } else if got_is_dev {
+        false
+    } else {
+        got_major == want_major
+    }
+}
+
+/// Classify a `git-everref` exit code (fail-closed: only 0 is Ok).
+#[total]
+pub fn classify_everref_exit(exit_code: i32) -> BackupStatus
+    ensures zero_is_ok { exit_code ≡ pos 0 → result ≡ types.BackupOk }
+    ensures only_zero_is_ok { result ≡ types.BackupOk → exit_code ≡ pos 0 }
+{
+    if exit_code == EVERREF_OK {
+        BackupStatus::BackupOk
+    } else if exit_code == EVERREF_REF_ERROR {
+        BackupStatus::RefError
+    } else if exit_code == EVERREF_USAGE {
+        BackupStatus::UsageError
+    } else {
+        BackupStatus::UnknownFailure
+    }
+}
+
+/// Whether a backup status must trigger `notify.command` (`backup_failed`).
+#[total]
+pub fn backup_should_notify(status: BackupStatus) -> bool
+    ensures ok_silent { status ≡ types.BackupOk → result ≡ false }
+    ensures non_ok_alerts { status ≢ types.BackupOk → result ≡ true }
+{
+    match status {
+        BackupStatus::BackupOk => false,
+        BackupStatus::RefError => true,
+        BackupStatus::UsageError => true,
+        BackupStatus::UnknownFailure => true,
+    }
+}
+
+/// Check Unix permission bits of a credential file (`internal/backupguard/check.go`).
+/// Returns `true` if readable/writable/executable by group or others (`mode & 0o077 != 0`).
+#[total]
+pub fn is_credential_mode_too_open(mode: u32) -> bool
+    ensures strict_0600_ok { mode ≡ 0o600 → result ≡ false }
+    ensures strict_0400_ok { mode ≡ 0o400 → result ≡ false }
+    ensures world_read_0644_warn { mode ≡ 0o644 → result ≡ true }
+    ensures group_read_0640_warn { mode ≡ 0o640 → result ≡ true }
+{
+    (mode & 0o077) != 0
+}
+
+/// Validate a Backup Guard repository name against path traversal and control bytes:
+/// - non-empty
+/// - cannot start with '.' (rejects ".", "..", hidden dirs)
+/// - cannot contain '/', '\\', NUL, or ASCII control chars
+#[total]
+pub fn is_safe_repo_name(name: &[u8]) -> bool
+    ensures non_empty { result ≡ true → 0 < length name.now }
+{
+    if name.len() == 0 {
+        return false;
+    }
+    if name[0] == b'.' {
+        return false;
+    }
+    for &b in name {
+        if b == b'/' || b == b'\\' || b < 0x20 || b == 0x7F {
+            return false;
+        }
+    }
+    true
+}
