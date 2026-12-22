@@ -1,0 +1,660 @@
+#![targets("x86_64-linux")]
+
+//! Native x86-64 Linux CLI and test runner for the experimental Rattle rewrite
+//! of git-warden (Push Guard & Backup Guard).
+//!
+//! All security-critical decisions delegate to the formally verified
+//! `warden_core` crate (proved with Rattle + AnTT).
+
+use std::env;
+use std::io::{self, Read};
+use std::process;
+use std::string::String;
+use std::vec::Vec;
+
+use warden_core::backup_rules::{
+    BackupStatus, backup_should_notify, classify_everref_exit,
+    is_credential_mode_too_open, is_everref_version_compatible,
+    is_git_version_supported, is_safe_repo_name,
+};
+use warden_core::content_rules::{
+    MODE_EXEC, MODE_REGULAR, MODE_SUBMODULE, MODE_SYMLINK,
+    check_blob_runs, check_invisible_char, contains_nul_byte,
+    evaluate_mode_change, is_base64_byte,
+};
+use warden_core::limits_rules::{
+    check_commit_timestamps, check_mass_delete_file, check_rate_limit,
+    check_size_large, check_size_limit, check_yellow_streak,
+};
+use warden_core::ref_rules::{
+    RefAction, check_ref_count, classify_prefix_matches, evaluate_ref_action,
+    is_allowed_ref_namespace, is_hex_byte, is_valid_oid, is_zero_oid,
+    starts_with_bytes,
+};
+use warden_core::verdict::{
+    Color, ForwardMode, color_rank, combine_color, decide_verdict,
+    may_disclose_rule_to_agent, may_forward, select_forward_mode,
+    should_notify_human,
+};
+
+fn color_name(c: Color) -> &'static str {
+    match c {
+        Color::Green => "green",
+        Color::Yellow => "yellow",
+        Color::Red => "red",
+    }
+}
+
+/// ASCII case-insensitive substring search (for CONTENT-SCANNER-ALLOW).
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.len() == 0 {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= limit {
+        let mut matched = true;
+        let mut j = 0;
+        while j < needle_lower.len() {
+            let b = haystack[i + j];
+            let lower = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            if lower != needle_lower[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Compute longest hex run and longest base64 run in a line (matching `longLiteral`).
+fn longest_blob_runs(line: &[u8]) -> (u64, u64) {
+    let mut hex_run: u64 = 0;
+    let mut b64_run: u64 = 0;
+    let mut max_hex: u64 = 0;
+    let mut max_b64: u64 = 0;
+    for &b in line {
+        if is_hex_byte(b) {
+            hex_run += 1;
+        } else {
+            hex_run = 0;
+        }
+        if is_base64_byte(b) {
+            b64_run += 1;
+        } else {
+            b64_run = 0;
+        }
+        if hex_run > max_hex {
+            max_hex = hex_run;
+        }
+        if b64_run > max_b64 {
+            max_b64 = b64_run;
+        }
+    }
+    (max_hex, max_b64)
+}
+
+/// Scan a single UTF-8 line for invisible/BiDi/tag codepoints (REQ-PG-021).
+/// Returns `Some(codepoint)` for the first disallowed invisible character.
+fn find_invisible_in_line(line: &str, line_no: u64) -> Option<u32> {
+    let mut offset: u64 = 0;
+    for ch in line.chars() {
+        let cp = ch as u32;
+        if check_invisible_char(cp, line_no, offset) == Color::Red {
+            return Some(cp);
+        }
+        offset += ch.len_utf8() as u64;
+    }
+    None
+}
+
+/// Evaluate content rules on raw file bytes (CONTENT-BINARY, CONTENT-SCANNER-ALLOW,
+/// CONTENT-INVISIBLE, CONTENT-BLOB). Returns worst Color and yellow-safe messages.
+fn scan_content_bytes(data: &[u8], min_hex: u64, min_b64: u64) -> (Color, Vec<String>) {
+    let mut worst = Color::Green;
+    let mut yellow_msgs: Vec<String> = Vec::new();
+
+    if contains_nul_byte(data) {
+        worst = combine_color(worst, Color::Yellow);
+        yellow_msgs.push(String::from("CONTENT-BINARY: binary file added or changed"));
+        return (worst, yellow_msgs);
+    }
+
+    let text = match core::str::from_utf8(data) {
+        Ok(s) => s,
+        Err(_) => {
+            worst = combine_color(worst, Color::Yellow);
+            yellow_msgs.push(String::from("CONTENT-BINARY: file is not valid UTF-8 text"));
+            return (worst, yellow_msgs);
+        }
+    };
+
+    let mut line_no: u64 = 0;
+    for line in text.split('\n') {
+        line_no += 1;
+        let lb = line.as_bytes();
+        if contains_ascii_ci(lb, b"gitleaks:allow") || contains_ascii_ci(lb, b"trufflehog:ignore") {
+            worst = combine_color(worst, Color::Red);
+        }
+        if find_invisible_in_line(line, line_no).is_some() {
+            worst = combine_color(worst, Color::Red);
+        }
+        let (max_hex, max_b64) = longest_blob_runs(lb);
+        if check_blob_runs(max_hex, max_b64, min_hex, min_b64) == Color::Yellow {
+            worst = combine_color(worst, Color::Yellow);
+            yellow_msgs.push(String::from("CONTENT-BLOB: long encoded literal detected"));
+        }
+    }
+
+    (worst, yellow_msgs)
+}
+
+/// Parse one Git `pre-receive` update line: `<old-oid> <new-oid> <refname>`.
+/// Returns `Err` on malformed line (caller fails closed -> Red).
+fn classify_prereceive_line(line: &str) -> Result<(RefAction, Color), &'static str> {
+    let trimmed = line.trim_end_matches('\r');
+    let mut parts = trimmed.split(' ');
+    let old_s = match parts.next() {
+        Some(s) => s,
+        None => return Err("missing old oid"),
+    };
+    let new_s = match parts.next() {
+        Some(s) => s,
+        None => return Err("missing new oid"),
+    };
+    let ref_s = match parts.next() {
+        Some(s) => s,
+        None => return Err("missing refname"),
+    };
+    if parts.next().is_some() {
+        return Err("extra fields in pre-receive line");
+    }
+
+    let old_b = old_s.as_bytes();
+    let new_b = new_s.as_bytes();
+    let ref_b = ref_s.as_bytes();
+    if !is_valid_oid(old_b) || !is_valid_oid(new_b) || old_b.len() != new_b.len() {
+        return Err("invalid oid");
+    }
+
+    if !is_allowed_ref_namespace(ref_b) {
+        let a = RefAction::InvalidNamespace;
+        return Ok((a, evaluate_ref_action(a)));
+    }
+
+    let is_tag = starts_with_bytes(ref_b, b"refs/tags/");
+    let old_zero = is_zero_oid(old_b);
+    let new_zero = is_zero_oid(new_b);
+
+    let action = if old_s == new_s {
+        RefAction::Noop
+    } else if new_zero {
+        RefAction::DeleteRef
+    } else if old_zero {
+        if is_tag {
+            RefAction::CreateTag
+        } else {
+            RefAction::CreateBranch
+        }
+    } else if is_tag {
+        RefAction::MoveTag
+    } else {
+        // Without spawning `git merge-base --is-ancestor`, non-ff requires git.
+        // We classify branch updates as FastForward here; the host git wrapper
+        // passes RefAction::NonFastForward when ancestry fails.
+        RefAction::FastForward
+    };
+    Ok((action, evaluate_ref_action(action)))
+}
+
+/// REQ-PG-005: Match a hex prefix against rejected SHAs for a given ref.
+/// Duplicate rejections of the exact same SHA count as 1 distinct match.
+fn match_approval_prefix(prefix: &str, rejected_shas: &[&str]) -> u8 {
+    let pb = prefix.as_bytes();
+    if pb.len() < 4 || !warden_core::ref_rules::is_all_hex(pb) {
+        return 0;
+    }
+    let mut matched: Vec<&str> = Vec::new();
+    for &sha in rejected_shas {
+        if starts_with_bytes(sha.as_bytes(), pb) {
+            let mut seen = false;
+            for &prev in &matched {
+                if prev == sha {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                matched.push(sha);
+            }
+        }
+    }
+    classify_prefix_matches(matched.len() as u64)
+}
+
+/// Parse leading decimal u32 from a byte slice, returning `(value, consumed_len)`.
+fn parse_u32_prefix(bytes: &[u8]) -> Option<(u32, usize)> {
+    let mut val: u32 = 0;
+    let mut n: usize = 0;
+    for &b in bytes {
+        if b >= b'0' && b <= b'9' {
+            let d = (b - b'0') as u32;
+            if val > 400_000_000 {
+                return None;
+            }
+            val = val * 10 + d;
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    if n == 0 { None } else { Some((val, n)) }
+}
+
+/// Parse `git version X.Y...` into `(major, minor)` (matching `internal/gitx/version.go`).
+fn parse_git_version(s: &str) -> Option<(u32, u32)> {
+    let b = s.as_bytes();
+    if !starts_with_bytes(b, b"git version ") {
+        return None;
+    }
+    let rest = &b[12..];
+    let (major, n1) = match parse_u32_prefix(rest) {
+        Some(v) => v,
+        None => return None,
+    };
+    if n1 >= rest.len() || rest[n1] != b'.' {
+        return None;
+    }
+    let (minor, _) = match parse_u32_prefix(&rest[n1 + 1..]) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some((major, minor))
+}
+
+/// Parse `everref` version token (`"dev"` or `"[v]MAJOR..."`) -> `(major, is_dev)`.
+fn parse_everref_version(s: &str) -> Option<(u32, bool)> {
+    let t = s.trim();
+    if t == "dev" {
+        return Some((0, true));
+    }
+    let b = t.as_bytes();
+    let start = if b.len() > 0 && b[0] == b'v' { 1 } else { 0 };
+    let (major, _) = match parse_u32_prefix(&b[start..]) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some((major, false))
+}
+
+fn read_stdin_all() -> Result<Vec<u8>, io::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stdin = io::stdin();
+    stdin.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn cmd_parse_updates() -> i32 {
+    let data = match read_stdin_all() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("verdict=red");
+            println!("message=internal error, try again later");
+            return 1;
+        }
+    };
+    let text = match core::str::from_utf8(&data) {
+        Ok(s) => s,
+        Err(_) => {
+            println!("verdict=red");
+            println!("message=internal error, try again later");
+            return 1;
+        }
+    };
+
+    let mut worst = Color::Green;
+    let mut had_error = false;
+    let mut ref_count: u64 = 0;
+    let mut yellow_notes: Vec<&'static str> = Vec::new();
+
+    for line in text.split('\n') {
+        if line.len() == 0 {
+            continue;
+        }
+        ref_count += 1;
+        match classify_prereceive_line(line) {
+            Ok((action, c)) => {
+                worst = combine_color(worst, c);
+                if action == RefAction::CreateTag {
+                    yellow_notes.push("REF-TAG-NEW: new tags can trigger releases; leave tagging to a human");
+                }
+            }
+            Err(_) => {
+                had_error = true;
+            }
+        }
+    }
+
+    // Default max_refs = 10 (defaults.yaml)
+    worst = combine_color(worst, check_ref_count(ref_count, 10));
+    let final_verdict = decide_verdict(worst, had_error);
+
+    println!("verdict={}", color_name(final_verdict));
+    println!("refs={}", ref_count);
+    println!("forward={}", may_forward(final_verdict));
+    println!("notify_human={}", should_notify_human(final_verdict));
+    if may_disclose_rule_to_agent(final_verdict) {
+        for note in &yellow_notes {
+            println!("finding={}", note);
+        }
+    } else if final_verdict == Color::Red {
+        if had_error {
+            println!("message=internal error, try again later");
+        } else {
+            println!("message=rejected: waiting for a human");
+        }
+    }
+    if may_forward(final_verdict) { 0 } else { 1 }
+}
+
+fn cmd_scan_content() -> i32 {
+    let data = match read_stdin_all() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("verdict=red");
+            println!("message=internal error, try again later");
+            return 1;
+        }
+    };
+    let (verdict, yellow_msgs) = scan_content_bytes(&data, 100, 200);
+    println!("verdict={}", color_name(verdict));
+    println!("forward={}", may_forward(verdict));
+    println!("notify_human={}", should_notify_human(verdict));
+    if may_disclose_rule_to_agent(verdict) {
+        for msg in &yellow_msgs {
+            println!("finding={}", msg);
+        }
+    } else if verdict == Color::Red {
+        println!("message=rejected: waiting for a human");
+    }
+    if may_forward(verdict) { 0 } else { 1 }
+}
+
+fn cmd_backup_check(args: &[String]) -> i32 {
+    // Usage: backup-check <repo_name> <git_version_str> <everref_got> <everref_want> <cred_mode_octal> <everref_exit>
+    if args.len() < 8 {
+        println!("usage: git-warden-rattle backup-check <repo> <git-ver> <everref-got> <everref-want> <cred-mode-dec> <exit-code>");
+        return 2;
+    }
+    let repo = &args[2];
+    let git_ver_s = &args[3];
+    let ev_got_s = &args[4];
+    let ev_want_s = &args[5];
+    let mode_s = &args[6];
+    let exit_s = &args[7];
+
+    let repo_ok = is_safe_repo_name(repo.as_bytes());
+    let git_ok = match parse_git_version(git_ver_s) {
+        Some((maj, min)) => is_git_version_supported(maj, min),
+        None => false,
+    };
+    let ev_ok = match (parse_everref_version(ev_got_s), parse_everref_version(ev_want_s)) {
+        (Some((gm, gd)), Some((wm, wd))) => is_everref_version_compatible(gm, gd, wm, wd),
+        _ => false,
+    };
+    let mode_val = match parse_u32_prefix(mode_s.as_bytes()) {
+        Some((v, _)) => v,
+        None => 0o777,
+    };
+    let cred_warn = is_credential_mode_too_open(mode_val);
+    let exit_val: i32 = match parse_u32_prefix(exit_s.as_bytes()) {
+        Some((v, _)) => v as i32,
+        None => -1,
+    };
+    let status = classify_everref_exit(exit_val);
+    let notify = backup_should_notify(status);
+
+    println!("repo_ok={}", repo_ok);
+    println!("git_ok={}", git_ok);
+    println!("everref_ok={}", ev_ok);
+    println!("cred_too_open={}", cred_warn);
+    println!("notify={}", notify);
+
+    if repo_ok && git_ok && ev_ok && status == BackupStatus::BackupOk {
+        println!("status=ok");
+        0
+    } else {
+        println!("status=failed");
+        1
+    }
+}
+
+fn check(passed: &mut u32, failed: &mut u32, name: &str, cond: bool) {
+    if cond {
+        *passed += 1;
+    } else {
+        *failed += 1;
+        println!("FAIL: {}", name);
+    }
+}
+
+fn run_self_tests() -> i32 {
+    let mut passed: u32 = 0;
+    let mut failed: u32 = 0;
+
+    // 1. Verdict lattice & fail-closed (REQ-PG-001..004)
+    check(&mut passed, &mut failed, "color_rank_order",
+        color_rank(Color::Green) < color_rank(Color::Yellow)
+        && color_rank(Color::Yellow) < color_rank(Color::Red));
+    check(&mut passed, &mut failed, "combine_red_dominates",
+        combine_color(Color::Green, Color::Red) == Color::Red
+        && combine_color(Color::Red, Color::Yellow) == Color::Red
+        && combine_color(Color::Yellow, Color::Green) == Color::Yellow
+        && combine_color(Color::Green, Color::Green) == Color::Green);
+    check(&mut passed, &mut failed, "fail_closed_error_is_red",
+        decide_verdict(Color::Green, true) == Color::Red
+        && decide_verdict(Color::Yellow, true) == Color::Red
+        && decide_verdict(Color::Green, false) == Color::Green);
+    check(&mut passed, &mut failed, "red_never_leaks_and_notifies",
+        !may_disclose_rule_to_agent(Color::Red)
+        && should_notify_human(Color::Red)
+        && !may_forward(Color::Red));
+    check(&mut passed, &mut failed, "yellow_discloses_and_no_human",
+        may_disclose_rule_to_agent(Color::Yellow)
+        && !should_notify_human(Color::Yellow)
+        && !may_forward(Color::Yellow));
+    check(&mut passed, &mut failed, "green_forwards_only",
+        may_forward(Color::Green) && !should_notify_human(Color::Green));
+
+    // 2. Forwarding & lease safety (REQ-PG-003)
+    check(&mut passed, &mut failed, "forward_ff_only",
+        select_forward_mode(Color::Green, false, false, false, false) == ForwardMode::FastForwardOnly);
+    check(&mut passed, &mut failed, "forward_destructive_unapproved_rejects",
+        select_forward_mode(Color::Green, true, false, false, false) == ForwardMode::Reject);
+    check(&mut passed, &mut failed, "forward_destructive_approved_lease_ok",
+        select_forward_mode(Color::Green, true, true, true, false) == ForwardMode::ForceWithLeaseApproved);
+    check(&mut passed, &mut failed, "forward_destructive_approved_lease_moved",
+        select_forward_mode(Color::Green, true, true, false, false) == ForwardMode::Reject);
+    check(&mut passed, &mut failed, "forward_destructive_allowlisted",
+        select_forward_mode(Color::Green, true, false, false, true) == ForwardMode::ForceWithLeaseCurrent);
+    check(&mut passed, &mut failed, "forward_non_green_always_rejects",
+        select_forward_mode(Color::Yellow, false, true, true, true) == ForwardMode::Reject
+        && select_forward_mode(Color::Red, false, true, true, true) == ForwardMode::Reject);
+
+    // 3. Ref rules & OID / namespace validation (REQ-PG-006..011)
+    let zero40 = "0000000000000000000000000000000000000000";
+    let sha_a  = "1111111111111111111111111111111111111111";
+    let sha_b  = "2222222222222222222222222222222222222222";
+    check(&mut passed, &mut failed, "oid_validation",
+        is_valid_oid(zero40.as_bytes())
+        && is_zero_oid(zero40.as_bytes())
+        && !is_zero_oid(sha_a.as_bytes())
+        && !is_valid_oid(b"not-an-oid"));
+    check(&mut passed, &mut failed, "ref_namespace_valid",
+        is_allowed_ref_namespace(b"refs/heads/main")
+        && is_allowed_ref_namespace(b"refs/tags/v1.0.0")
+        && !is_allowed_ref_namespace(b"refs/heads/")
+        && !is_allowed_ref_namespace(b"refs/tags/")
+        && !is_allowed_ref_namespace(b"refs/notes/commits")
+        && !is_allowed_ref_namespace(b"refs/pull/1/head"));
+    check(&mut passed, &mut failed, "ref_actions_colors",
+        evaluate_ref_action(RefAction::DeleteRef) == Color::Red
+        && evaluate_ref_action(RefAction::NonFastForward) == Color::Red
+        && evaluate_ref_action(RefAction::MoveTag) == Color::Red
+        && evaluate_ref_action(RefAction::InvalidNamespace) == Color::Red
+        && evaluate_ref_action(RefAction::CreateTag) == Color::Yellow
+        && evaluate_ref_action(RefAction::CreateBranch) == Color::Green
+        && evaluate_ref_action(RefAction::FastForward) == Color::Green);
+    check(&mut passed, &mut failed, "ref_count_limit",
+        check_ref_count(10, 10) == Color::Green && check_ref_count(11, 10) == Color::Red);
+
+    // Pre-receive line parsing
+    let line_del = "1111111111111111111111111111111111111111 0000000000000000000000000000000000000000 refs/heads/feat";
+    let line_tag = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/tags/v1.0";
+    let line_move_tag = "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/tags/v1.0";
+    let line_ns = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/notes/foo";
+    check(&mut passed, &mut failed, "prereceive_delete_red",
+        classify_prereceive_line(line_del) == Ok((RefAction::DeleteRef, Color::Red)));
+    check(&mut passed, &mut failed, "prereceive_new_tag_yellow",
+        classify_prereceive_line(line_tag) == Ok((RefAction::CreateTag, Color::Yellow)));
+    check(&mut passed, &mut failed, "prereceive_move_tag_red",
+        classify_prereceive_line(line_move_tag) == Ok((RefAction::MoveTag, Color::Red)));
+    check(&mut passed, &mut failed, "prereceive_bad_ns_red",
+        classify_prereceive_line(line_ns) == Ok((RefAction::InvalidNamespace, Color::Red)));
+    check(&mut passed, &mut failed, "prereceive_malformed_err",
+        classify_prereceive_line("bad line").is_err());
+
+    // 4. Approval prefix matching (REQ-PG-005)
+    let rejected = [
+        "abcdef1111111111111111111111111111111111",
+        "abcdef1111111111111111111111111111111111", // duplicate of same SHA -> NOT ambiguous
+        "abcd999999999999999999999999999999999999",
+    ];
+    check(&mut passed, &mut failed, "approval_prefix_unique",
+        match_approval_prefix("abcdef", &rejected) == 1);
+    check(&mut passed, &mut failed, "approval_prefix_ambiguous",
+        match_approval_prefix("abcd", &rejected) == 2);
+    check(&mut passed, &mut failed, "approval_prefix_none",
+        match_approval_prefix("deadbeef", &rejected) == 0);
+    check(&mut passed, &mut failed, "approval_prefix_too_short",
+        match_approval_prefix("abc", &rejected) == 0);
+
+    // 5. Mode rules (REQ-PG-016..018)
+    check(&mut passed, &mut failed, "mode_becomes_exec_yellow",
+        evaluate_mode_change(MODE_REGULAR, MODE_EXEC, false) == Color::Yellow);
+    check(&mut passed, &mut failed, "mode_already_exec_green",
+        evaluate_mode_change(MODE_EXEC, MODE_EXEC, false) == Color::Green);
+    check(&mut passed, &mut failed, "mode_deleted_green",
+        evaluate_mode_change(MODE_REGULAR, MODE_EXEC, true) == Color::Green);
+    check(&mut passed, &mut failed, "mode_symlink_and_submodule_yellow",
+        evaluate_mode_change(MODE_REGULAR, MODE_SYMLINK, false) == Color::Yellow
+        && evaluate_mode_change(MODE_REGULAR, MODE_SUBMODULE, false) == Color::Yellow);
+
+    // 6. Content rules (REQ-PG-020..023)
+    let (c_clean, _) = scan_content_bytes(b"fn hello() { return 42; }\n", 100, 200);
+    let (c_bin, _) = scan_content_bytes(b"abc\0def", 100, 200);
+    let (c_allow, _) = scan_content_bytes(b"secret = 'x' // GitLeaks:Allow\n", 100, 200);
+    let (c_bom_ok, _) = scan_content_bytes("\u{FEFF}hello world\n".as_bytes(), 100, 200);
+    let (c_rlo_red, _) = scan_content_bytes("let x = \"\u{202E}admin\";\n".as_bytes(), 100, 200);
+    check(&mut passed, &mut failed, "content_clean_green", c_clean == Color::Green);
+    check(&mut passed, &mut failed, "content_nul_binary_yellow", c_bin == Color::Yellow);
+    check(&mut passed, &mut failed, "content_scanner_allow_red", c_allow == Color::Red);
+    check(&mut passed, &mut failed, "content_leading_bom_allowed", c_bom_ok == Color::Green);
+    check(&mut passed, &mut failed, "content_bidi_rlo_red", c_rlo_red == Color::Red);
+    check(&mut passed, &mut failed, "content_blob_thresholds",
+        check_blob_runs(100, 100, 100, 200) == Color::Yellow
+        && check_blob_runs(99, 199, 100, 200) == Color::Green
+        && check_blob_runs(10, 200, 100, 200) == Color::Yellow);
+
+    // 7. Size, Mass-Delete, Rate, and Metadata rules (REQ-PG-026..037)
+    check(&mut passed, &mut failed, "size_limit_hard",
+        check_size_limit(2000, 50000, 50000000, 10000000, 2000, 50000, 50000000, 10000000) == Color::Green
+        && check_size_limit(2001, 10, 10, 10, 2000, 50000, 50000000, 10000000) == Color::Red);
+    check(&mut passed, &mut failed, "size_large_soft",
+        check_size_large(200, 5000, 100, 1000000, 200, 5000, 100, 1000000) == Color::Green
+        && check_size_large(10, 10, 101, 10, 200, 5000, 100, 1000000) == Color::Yellow);
+    check(&mut passed, &mut failed, "size_mass_delete",
+        check_mass_delete_file(60, 100, 100, 50) == Color::Green   // old_lines <= min_lines -> exempt
+        && check_mass_delete_file(51, 101, 100, 50) == Color::Yellow // 5100 > 5050 -> fires
+        && check_mass_delete_file(50, 101, 100, 50) == Color::Green);
+    check(&mut passed, &mut failed, "rate_limit_and_streak",
+        check_rate_limit(29, 30) == Color::Green
+        && check_rate_limit(30, 30) == Color::Red
+        && check_yellow_streak(false, 4, 5) == Color::Green
+        && check_yellow_streak(false, 5, 5) == Color::Red
+        && check_yellow_streak(true, 0, 5) == Color::Red);
+    check(&mut passed, &mut failed, "meta_timestamps",
+        check_commit_timestamps(1_700_000_000, 1_700_000_000, 1_700_000_000, true, 1_699_999_000, 86400, 600) == Color::Green
+        && check_commit_timestamps(1_700_000_000, 1_700_000_000, 1_699_998_000, true, 1_699_999_000, 86400, 600) == Color::Yellow
+        && check_commit_timestamps(1_700_000_000, 1_700_001_000, 1_700_000_000, false, 0, 86400, 600) == Color::Yellow);
+
+    // 8. Backup Guard rules (git version, everref version & exit, cred perms, repo names)
+    check(&mut passed, &mut failed, "bg_git_version",
+        parse_git_version("git version 2.47.3") == Some((2, 47))
+        && is_git_version_supported(2, 42)
+        && !is_git_version_supported(2, 41)
+        && !is_git_version_supported(1, 99)
+        && is_git_version_supported(3, 0));
+    check(&mut passed, &mut failed, "bg_everref_version",
+        parse_everref_version("v1.4.2") == Some((1, false))
+        && parse_everref_version("dev") == Some((0, true))
+        && is_everref_version_compatible(1, false, 1, false)
+        && !is_everref_version_compatible(2, false, 1, false)
+        && !is_everref_version_compatible(0, true, 1, false)
+        && is_everref_version_compatible(0, true, 0, true));
+    check(&mut passed, &mut failed, "bg_everref_exit_and_notify",
+        classify_everref_exit(0) == BackupStatus::BackupOk
+        && !backup_should_notify(BackupStatus::BackupOk)
+        && classify_everref_exit(1) == BackupStatus::RefError
+        && backup_should_notify(BackupStatus::RefError)
+        && classify_everref_exit(2) == BackupStatus::UsageError
+        && classify_everref_exit(99) == BackupStatus::UnknownFailure);
+    check(&mut passed, &mut failed, "bg_cred_perms",
+        !is_credential_mode_too_open(0o600)
+        && !is_credential_mode_too_open(0o400)
+        && is_credential_mode_too_open(0o644)
+        && is_credential_mode_too_open(0o640));
+    check(&mut passed, &mut failed, "bg_safe_repo_name",
+        is_safe_repo_name(b"git-warden")
+        && !is_safe_repo_name(b"")
+        && !is_safe_repo_name(b"..")
+        && !is_safe_repo_name(b".hidden")
+        && !is_safe_repo_name(b"a/b")
+        && !is_safe_repo_name(b"bad\0name"));
+
+    let _ = sha_b;
+
+    println!("self-test: {} passed, {} failed", passed, failed);
+    if failed == 0 { 0 } else { 1 }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let code = if args.len() < 2 {
+        println!("git-warden-rattle (experimental Rattle rewrite)");
+        println!("subcommands: self-test | parse-updates | scan-content | backup-check");
+        0
+    } else if args[1] == "self-test" {
+        run_self_tests()
+    } else if args[1] == "parse-updates" {
+        cmd_parse_updates()
+    } else if args[1] == "scan-content" {
+        cmd_scan_content()
+    } else if args[1] == "backup-check" {
+        cmd_backup_check(&args)
+    } else {
+        println!("unknown subcommand: {}", args[1]);
+        2
+    };
+    if code != 0 {
+        process::exit(code);
+    }
+}
