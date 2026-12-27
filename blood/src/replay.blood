@@ -1,0 +1,59 @@
+namespace warden
+
+/// ReplayCounts is one rule's tally across a replay.
+pub struct ReplayCounts {
+    pub red: i64 = 0
+    pub yellow: i64 = 0
+    pub steps: i64 = 0
+}
+
+/// ReplayResult is the outcome of replaying a branch's history.
+pub struct ReplayResult {
+    pub steps: i64 = 0
+    pub green: i64 = 0
+    pub yellow: i64 = 0
+    pub red: i64 = 0
+    pub by_rule: Map<str, ReplayCounts> = Map.new()
+}
+
+/// replay runs the rules over existing history: every first-parent step of
+/// ref is treated as one push (the push time is the commit's committer time).
+/// Nothing is forwarded and nothing is written to the journal.
+pub fn replay(g: Git, cfg: Config, ref_name: str) -> ReplayResult needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError, EvalError } {
+    let lookback = match cfg.rules.get_view("META-UNSIGNED") { .Some(v) => v.lookback, .None => 0 }
+    let steps = lines(g, ["rev-list", "--first-parent", "--reverse", ref_name.clone()])?
+    let res = ReplayResult {}
+    let prev: str = "".clone()
+    for oid in steps {
+        let raw = run(g, ["cat-file", "commit", oid.clone()])?
+        let c = parse_commit(oid.clone(), raw)?
+        let remote = Map.new<str, str>()
+        if prev != "" { remote.insert(ref_name.clone(), prev.clone()) }
+        let d = normalize(g, [Update { ref_name: ref_name.clone(), new_oid: oid.clone() }], remote, c.committer, lookback)?
+        let r = evaluate(cfg.clone(), d)?
+        let v = verdict(r.findings.view_of())
+        if v == Color.Green {
+            res.green = res.green + 1
+        } else if v == Color.Yellow {
+            res.yellow = res.yellow + 1
+        } else {
+            res.red = res.red + 1
+        }
+        res.steps = res.steps + 1
+        let hit = Set.new()
+        for f in r.findings {
+            let rc = match res.by_rule.lookup(f.rule.clone()) {
+                .Some(rc) => rc
+                .None => ReplayCounts {}
+            }
+            if f.color == Color.Red { rc.red = rc.red + 1 } else { rc.yellow = rc.yellow + 1 }
+            if !hit.contains(f.rule.clone()) {
+                hit.insert(f.rule.clone())
+                rc.steps = rc.steps + 1
+            }
+            res.by_rule.insert(f.rule.clone(), rc)
+        }
+        prev = oid.clone()
+    }
+    res
+}

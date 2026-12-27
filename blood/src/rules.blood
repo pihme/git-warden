@@ -46,7 +46,8 @@ fn record_allowed(mut acc: Acc, rule_id: str, ref_name: str) {
 }
 
 /// check decides one subject of rule id and records a finding if it fires.
-fn check(mut acc: Acc, cfg: Config, id: str, subject: str, triggered: bool, f: Finding) {
+/// It takes `f` by move: the caller's Finding is consumed and mutated in place.
+fn check(mut acc: Acc, cfg: Config, id: str, subject: str, triggered: bool, move f: Finding) {
     let (enabled, color, fires_it, allowed_it) = match cfg.rules.get_view(id) {
         .Some(v) => (v.enabled, v.color,
             fires_rule(v.enabled, v.allow.view_of(), v.deny.view_of(), subject, triggered),
@@ -59,26 +60,25 @@ fn check(mut acc: Acc, cfg: Config, id: str, subject: str, triggered: bool, f: F
         }
         return
     }
-    let ff = f.clone()
-    ff.rule = id.clone()
-    ff.color = color
-    let key = finding_key(ff.clone())
+    // dedup key is computed before mutating f, so f is never cloned.
+    let key = finding_key(f)
     if acc.seen.contains(key) { return }
     acc.seen.insert(key)
-    acc.findings.push(move ff)
+    f.rule = id.clone()
+    f.color = color
+    acc.findings.push(move f)
 }
 
 /// fire records a finding for a rule without subject (allow/deny ignored).
-fn fire(mut acc: Acc, cfg: Config, id: str, f: Finding) {
+fn fire(mut acc: Acc, cfg: Config, id: str, move f: Finding) {
     let (enabled, color) = match cfg.rules.get_view(id) {
         .Some(v) => (v.enabled, v.color)
         .None => (false, Color.Green)
     }
     if !enabled { return }
-    let ff = f.clone()
-    ff.rule = id.clone()
-    ff.color = color
-    acc.findings.push(move ff)
+    f.rule = id.clone()
+    f.color = color
+    acc.findings.push(move f)
 }
 
 fn ref_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } {
@@ -91,13 +91,13 @@ fn ref_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } {
         let ref_name = rd.ref_name.clone()
         let ns = !is_branch(rd) && !is_tag(rd)
         let msg = if ns { "ref outside refs/heads/* and refs/tags/*" } else { "pushes to this ref are reserved for a human" }
-        check(mut acc, cfg, "REF-NAMESPACE", ref_name.clone(), ns, Finding { ref_name: ref_name.clone(), message: msg })
+        check(mut acc, cfg, "REF-NAMESPACE", ref_name, ns, Finding { ref_name: ref_name.clone(), message: msg })
         match rd.kind {
-            Kind.Delete => check(mut acc, cfg, "REF-DELETE", ref_name.clone(), true, Finding { ref_name: ref_name.clone(), message: "ref is deleted" }),
-            Kind.NonFF => check(mut acc, cfg, "REF-NON-FF", ref_name.clone(), true, Finding { ref_name: ref_name.clone(), message: "history is rewritten (not a fast-forward of the remote's ${short(rd.old_oid)})" }),
-            Kind.TagMove => check(mut acc, cfg, "REF-TAG-MOVE", ref_name.clone(), true, Finding { ref_name: ref_name.clone(), message: "existing tag is moved" }),
+            Kind.Delete => check(mut acc, cfg, "REF-DELETE", ref_name, true, Finding { ref_name: ref_name.clone(), message: "ref is deleted" }),
+            Kind.NonFF => check(mut acc, cfg, "REF-NON-FF", ref_name, true, Finding { ref_name: ref_name.clone(), message: "history is rewritten (not a fast-forward of the remote's ${short(rd.old_oid)})" }),
+            Kind.TagMove => check(mut acc, cfg, "REF-TAG-MOVE", ref_name, true, Finding { ref_name: ref_name.clone(), message: "existing tag is moved" }),
             Kind.Create => if is_tag(rd) {
-                check(mut acc, cfg, "REF-TAG-NEW", ref_name.clone(), true, Finding { ref_name: ref_name.clone(), message: "new tags can trigger releases; leave tagging to a human" })
+                check(mut acc, cfg, "REF-TAG-NEW", ref_name, true, Finding { ref_name: ref_name.clone(), message: "new tags can trigger releases; leave tagging to a human" })
             },
             _ => {}
         }
@@ -119,7 +119,7 @@ fn path_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } {
                     } else {
                         "this path is reserved for a human"
                     }
-                    check(mut acc, cfg, id, p.clone(), matched, Finding { ref_name: rd.ref_name.clone(), path: p.clone(), message: msg })
+                    check(mut acc, cfg, id, p, matched, Finding { ref_name: rd.ref_name.clone(), path: p.clone(), message: msg })
                 }
             }
         }
@@ -133,10 +133,10 @@ fn mode_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } {
             if fc.status == "D" { continue }
             match fc.new_mode {
                 "100755" => if fc.old_mode != "100755" {
-                    check(mut acc, cfg, "MODE-EXEC", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file becomes executable (mode 100755); commit it as 100644" })
+                    check(mut acc, cfg, "MODE-EXEC", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file becomes executable (mode 100755); commit it as 100644" })
                 },
-                "120000" => check(mut acc, cfg, "MODE-SYMLINK", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "symlink added or changed" }),
-                "160000" => check(mut acc, cfg, "MODE-SUBMODULE", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "submodule (gitlink) added or changed" }),
+                "120000" => check(mut acc, cfg, "MODE-SYMLINK", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "symlink added or changed" }),
+                "160000" => check(mut acc, cfg, "MODE-SUBMODULE", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "submodule (gitlink) added or changed" }),
                 _ => {}
             }
         }
@@ -155,24 +155,24 @@ fn content_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } 
             // benefit of the type system). The `binary` flag still carries the
             // git-level binary decision.
             if fc.binary {
-                check(mut acc, cfg, "CONTENT-BINARY", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "binary file added or changed" })
+                check(mut acc, cfg, "CONTENT-BINARY", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "binary file added or changed" })
                 continue
             }
             for l in fc.lines {
-                let lower = std.text.ascii_lower_str(l.text.clone())
+                let lower = std.text.ascii_lower_str(l.text)
                 if lower.contains("gitleaks:allow") || lower.contains("trufflehog:ignore") {
-                    check(mut acc, cfg, "CONTENT-SCANNER-ALLOW", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "inline exception for the secret scanner" })
+                    check(mut acc, cfg, "CONTENT-SCANNER-ALLOW", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "inline exception for the secret scanner" })
                 }
                 for c in l.text.chars() {
                     if invisible(c) {
-                        check(mut acc, cfg, "CONTENT-INVISIBLE", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "invisible or bidi control character U+${c.to_u64()}" })
+                        check(mut acc, cfg, "CONTENT-INVISIBLE", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "invisible or bidi control character U+${c.to_u64()}" })
                         break
                     }
                 }
-                let (kind, n) = long_literal(l.text.clone(), min_b64, min_hex)
+                let (kind, n) = long_literal(l.text, min_b64, min_hex)
                 if kind != "" {
                     let limit = if kind == "hex" { min_hex } else { min_b64 }
-                    check(mut acc, cfg, "CONTENT-BLOB", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "${kind} literal of ${n} characters (limit ${limit}); keep generated or encoded data out of the push" })
+                    check(mut acc, cfg, "CONTENT-BLOB", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "${kind} literal of ${n} characters (limit ${limit}); keep generated or encoded data out of the push" })
                 }
             }
         }
@@ -226,12 +226,12 @@ fn meta_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } {
         let signed = if unsigned_enabled && lookback > 0 { signed_result(d, rd)? } else { false }
         for c in rd.commits {
             if signed && !c.signed {
-                check(mut acc, cfg, "META-UNSIGNED", subj.clone(), true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "commit is not signed, but the last ${lookback} commits on ${subj} are" })
+                check(mut acc, cfg, "META-UNSIGNED", subj, true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "commit is not signed, but the last ${lookback} commits on ${subj} are" })
             }
             for p in c.parents {
                 match parent_times.lookup(p) {
                     .Some(t) => if c.committer < t {
-                        check(mut acc, cfg, "META-BACKDATED", subj.clone(), true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "committer date is earlier than its parent's; recommit with the current date" })
+                        check(mut acc, cfg, "META-BACKDATED", subj, true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "committer date is earlier than its parent's; recommit with the current date" })
                     },
                     .None => if back_enabled {
                         fail EvalError { message: "META-BACKDATED: parent ${short(p)} was not read" }
@@ -239,10 +239,10 @@ fn meta_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } {
                 }
             }
             if c.committer < d.now - max_age {
-                check(mut acc, cfg, "META-BACKDATED", subj.clone(), true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "committer date is more than ${max_age} seconds before the push; recommit with the current date" })
+                check(mut acc, cfg, "META-BACKDATED", subj, true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "committer date is more than ${max_age} seconds before the push; recommit with the current date" })
             }
             if c.author > d.now + max_skew || c.committer > d.now + max_skew {
-                check(mut acc, cfg, "META-FUTURE", subj.clone(), true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "author or committer date is more than ${max_skew} seconds after the push; fix the clock and recommit" })
+                check(mut acc, cfg, "META-FUTURE", subj, true, Finding { ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "author or committer date is more than ${max_skew} seconds after the push; fix the clock and recommit" })
             }
         }
     }
@@ -274,35 +274,35 @@ fn size_rules(mut acc: Acc, cfg: Config, d: Delta) -> () fails { EvalError } {
         let n_commits: i64 = rd.commits.len().to_i64()
         // SIZE-LIMIT
         if n_files > hard.0 {
-            check(mut acc, cfg, "SIZE-LIMIT", rd.ref_name.clone(), true, Finding { ref_name: rd.ref_name.clone(), message: "${n_files} changed files (limit ${hard.0}); split the change into smaller pushes" })
+            check(mut acc, cfg, "SIZE-LIMIT", rd.ref_name, true, Finding { ref_name: rd.ref_name.clone(), message: "${n_files} changed files (limit ${hard.0}); split the change into smaller pushes" })
         }
         if lines > hard.1 {
-            check(mut acc, cfg, "SIZE-LIMIT", rd.ref_name.clone(), true, Finding { ref_name: rd.ref_name.clone(), message: "${lines} changed lines (limit ${hard.1}); split the change into smaller pushes" })
+            check(mut acc, cfg, "SIZE-LIMIT", rd.ref_name, true, Finding { ref_name: rd.ref_name.clone(), message: "${lines} changed lines (limit ${hard.1}); split the change into smaller pushes" })
         }
         if rd.new_bytes > hard.2 {
-            check(mut acc, cfg, "SIZE-LIMIT", rd.ref_name.clone(), true, Finding { ref_name: rd.ref_name.clone(), message: "${rd.new_bytes} bytes of new objects (limit ${hard.2})" })
+            check(mut acc, cfg, "SIZE-LIMIT", rd.ref_name, true, Finding { ref_name: rd.ref_name.clone(), message: "${rd.new_bytes} bytes of new objects (limit ${hard.2})" })
         }
         // SIZE-LARGE
         if n_files > soft.0 {
-            check(mut acc, cfg, "SIZE-LARGE", rd.ref_name.clone(), true, Finding { ref_name: rd.ref_name.clone(), message: "${n_files} changed files (limit ${soft.0}); split the change into smaller pushes" })
+            check(mut acc, cfg, "SIZE-LARGE", rd.ref_name, true, Finding { ref_name: rd.ref_name.clone(), message: "${n_files} changed files (limit ${soft.0}); split the change into smaller pushes" })
         }
         if lines > soft.1 {
-            check(mut acc, cfg, "SIZE-LARGE", rd.ref_name.clone(), true, Finding { ref_name: rd.ref_name.clone(), message: "${lines} changed lines (limit ${soft.1}); split the change into smaller pushes" })
+            check(mut acc, cfg, "SIZE-LARGE", rd.ref_name, true, Finding { ref_name: rd.ref_name.clone(), message: "${lines} changed lines (limit ${soft.1}); split the change into smaller pushes" })
         }
         if n_commits > soft.2 {
-            check(mut acc, cfg, "SIZE-LARGE", rd.ref_name.clone(), true, Finding { ref_name: rd.ref_name.clone(), message: "${n_commits} new commits (limit ${soft.2})" })
+            check(mut acc, cfg, "SIZE-LARGE", rd.ref_name, true, Finding { ref_name: rd.ref_name.clone(), message: "${n_commits} new commits (limit ${soft.2})" })
         }
         for fc in rd.files {
             if fc.status == "D" { continue }
             if fc.new_size > hard.3 {
-                check(mut acc, cfg, "SIZE-LIMIT", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file has ${fc.new_size} bytes (limit ${hard.3})" })
+                check(mut acc, cfg, "SIZE-LIMIT", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file has ${fc.new_size} bytes (limit ${hard.3})" })
             }
             if fc.new_size > soft.3 {
-                check(mut acc, cfg, "SIZE-LARGE", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file has ${fc.new_size} bytes (limit ${soft.3})" })
+                check(mut acc, cfg, "SIZE-LARGE", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file has ${fc.new_size} bytes (limit ${soft.3})" })
             }
         }
         if deleted > del.0 {
-            check(mut acc, cfg, "SIZE-MASS-DELETE", rd.ref_name.clone(), true, Finding { ref_name: rd.ref_name.clone(), message: "${deleted} files deleted (limit ${del.0})" })
+            check(mut acc, cfg, "SIZE-MASS-DELETE", rd.ref_name, true, Finding { ref_name: rd.ref_name.clone(), message: "${deleted} files deleted (limit ${del.0})" })
         }
         mass_delete_share(mut acc, cfg, rd, del.1, del.2, del.3)?
     }
@@ -320,7 +320,7 @@ fn mass_delete_share(mut acc: Acc, cfg: Config, rd: RefDelta, share: i64, min_li
         }
         let old = fc.old_lines
         if old > min_lines && fc.deleted * 100 > old * share {
-            check(mut acc, cfg, "SIZE-MASS-DELETE", fc.path.clone(), true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "${fc.deleted} of the file's ${old} lines removed (limit ${share}%)" })
+            check(mut acc, cfg, "SIZE-MASS-DELETE", fc.path, true, Finding { ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "${fc.deleted} of the file's ${old} lines removed (limit ${share}%)" })
         }
     }
     ()

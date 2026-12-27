@@ -13,7 +13,7 @@ test "normalize then evaluate detects an invisible character (end to end)" {
         let oid = line(g, ["rev-parse", "HEAD"])?
         let updates = [Update { ref_name: "refs/heads/main", new_oid: oid.clone() }]
         let remote = Map.new<str, str>()
-        let d = normalize(g, updates, remote, 0)?
+        let d = normalize(g, updates, remote, 0, 0)?
         assert d.refs.len() == 1
         assert d.refs[0].kind == Kind.Create
         assert d.refs[0].files.len() == 1

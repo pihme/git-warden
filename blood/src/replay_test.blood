@@ -1,0 +1,25 @@
+namespace warden
+
+test "replay re-evaluates each first-parent step" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("replay")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        // commit 1: clean
+        std.sys.write_text("${dir}/a.txt", "hello\n")?
+        run(g, ["add", "a.txt"])?
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "c1"])?
+        // commit 2: an invisible char -> red
+        std.sys.write_text("${dir}/b.txt", "hi\u{200B}there\n")?
+        run(g, ["add", "b.txt"])?
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "c2"])?
+        let cfg = load_merged("agent:\n  name: t\n", "", "")?
+        let res = replay(g, cfg, "refs/heads/main")?
+        assert res.steps == 2
+        assert res.green == 1
+        assert res.red == 1
+        assert (res.by_rule.lookup("CONTENT-INVISIBLE") ?? ReplayCounts {}).steps == 1
+    }
+}

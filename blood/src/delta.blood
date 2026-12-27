@@ -389,9 +389,23 @@ pub fn added_lines(g: Git, base: str, head: str) -> Map<str, Vec<Line>> needs { 
     res
 }
 
+/// signed_history reports whether the last n first-parent commits of start all
+/// carry a signature. With fewer than n commits the rule stays quiet.
+pub fn signed_history(g: Git, start: str, n: i64) -> bool needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+    let oids = lines(g, ["rev-list", "--first-parent", "--max-count=${n}", start.clone()])?
+    if oids.len() < n.to_u64() { return false }
+    let cs = batch_commits(g, oids.view_of())?
+    for c in cs {
+        if !c.signed { return false }
+    }
+    true
+}
+
 /// normalize computes a Delta for a set of updates against the remote state.
-pub fn normalize(g: Git, updates: [Update], remote: Map<str, str>, now: i64) -> Delta needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+/// lookback > 0 performs the META-UNSIGNED signed-history read for FF updates.
+pub fn normalize(g: Git, updates: [Update], remote: Map<str, str>, now: i64, lookback: i64) -> Delta needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
     let d = Delta { remote: remote.clone(), now: now }
+    let seen = Set.new()
     for u in updates {
         let old = match remote.lookup(u.ref_name.clone()) {
             .Some(o) => o
@@ -406,6 +420,9 @@ pub fn normalize(g: Git, updates: [Update], remote: Map<str, str>, now: i64) -> 
         }
         let new_commit = peel(g, u.new_oid.clone())?
         rd.new_commit = new_commit.clone()
+        if !is_zero(old.clone()) {
+            rd.old_commit = peel(g, old.clone())?
+        }
         // base: merge-base for non-ff, old for ff, empty tree for create
         let base = if kind == Kind.NonFF || kind == Kind.TagMove {
             merge_base(g, old.clone(), new_commit.clone())?
@@ -427,6 +444,18 @@ pub fn normalize(g: Git, updates: [Update], remote: Map<str, str>, now: i64) -> 
         // new commits
         let oids = split_lines(run(g, ["rev-list", new_commit.clone()])?)
         rd.commits = batch_commits(g, oids.view_of())?
+        for c in rd.commits {
+            if !seen.contains(c.oid.clone()) {
+                seen.insert(c.oid.clone())
+                d.commits.push(c.clone())
+            }
+        }
+        // META-UNSIGNED lookback (needs_lookback is true for FF/non-FF: the
+        // branch has an old commit, is not a tag move, and is not a tag)
+        if lookback > 0 && rd.old_commit != "" && kind != Kind.TagMove && !is_tag && rd.commits.len() > 0 {
+            rd.lookback_read = true
+            rd.signed_history = signed_history(g, rd.old_commit.clone(), lookback)?
+        }
         d.refs.push(rd)
     }
     d
