@@ -1,0 +1,35 @@
+namespace warden
+
+test "count_event counts everref events in order" {
+    let r = BackupResult {}
+    count_event(mut r, "branch main [new lineage]")
+    count_event(mut r, "branch dev [new]")
+    count_event(mut r, "tag v1 [re-tagged]")
+    count_event(mut r, "branch old [deleted]")
+    count_event(mut r, "branch back [regressed]")
+    assert r.rewritten == 1
+    assert r.new == 1
+    assert r.retagged == 1
+    assert r.deleted == 1
+    assert r.regressed == 1
+}
+
+test "want_branches selects non-excluded branches" {
+    let refs = Map.new<str, str>()
+    refs.insert("refs/heads/main", "a")
+    refs.insert("refs/heads/release/1", "b")
+    refs.insert("refs/tags/v1", "c")
+    let repo = Repo { name: "r", remote: "/x", exclude_branches: [compile_pattern("release/.*")?] }
+    let (want, excluded) = want_branches(refs, repo)
+    assert want.len() == 1
+    assert want[0] == "main"
+    assert excluded == 1
+}
+
+test "parse_protected extracts branch names" {
+    let lines = ["everref.remotes/origin/main.remote backup", "everref.remotes/origin/dev.remote backup"]
+    let m = parse_protected(lines)
+    assert m.contains("main")
+    assert m.contains("dev")
+    assert !m.contains("backup")
+}

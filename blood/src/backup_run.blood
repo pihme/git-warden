@@ -1,0 +1,64 @@
+namespace warden
+
+/// BackupResult is the counted outcome of one repo's everref run.
+pub struct BackupResult {
+    pub new: i64 = 0
+    pub rewritten: i64 = 0
+    pub deleted: i64 = 0
+    pub retagged: i64 = 0
+    pub regressed: i64 = 0
+}
+
+/// count_event counts the event on one line of everref run's output. Order
+/// matters: "[new lineage]" is checked before "[new]".
+pub fn count_event(mut res: BackupResult, l: str) -> () {
+    if l.contains("[new lineage]") {
+        res.rewritten = res.rewritten + 1
+    } else if l.contains("[new]") {
+        res.new = res.new + 1
+    } else if l.contains("[re-tagged]") {
+        res.retagged = res.retagged + 1
+    } else if l.contains("[regressed]") {
+        res.regressed = res.regressed + 1
+    } else if l.contains("[deleted]") {
+        res.deleted = res.deleted + 1
+    }
+}
+
+/// want_branches returns the remote's branch names (without refs/heads/) that
+/// are not excluded, plus the count of excluded ones.
+pub fn want_branches(refs: Map<str, str>, repo: Repo) -> (Vec<str>, i64) {
+    let want = Vec.new()
+    let n_excluded: i64 = 0
+    for (ref_name, _) in refs.entries() {
+        if !ref_name.starts_with("refs/heads/") { continue }
+        let b = ref_name[11..].clone()
+        if excluded(repo, b.clone()) {
+            n_excluded = n_excluded + 1
+            continue
+        }
+        want.push(b)
+    }
+    want.sort_by { (a, b) -> Ordering => a.cmp(b) }
+    (want, n_excluded)
+}
+
+fn trim_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..].clone() } else { s.clone() }
+}
+
+fn trim_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) { s[0..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+/// parse_protected extracts the branch names from git config --get-regexp
+/// '^everref\.remotes/origin/.*\.remote$' output.
+pub fn parse_protected(lines: [str]) -> Map<str, bool> {
+    let out = Map.new<str, bool>()
+    for l in lines {
+        let key = cut_once(l, " ").0
+        let b = trim_suffix(trim_prefix(key.clone(), "everref.remotes/origin/"), ".remote")
+        if b != "" && b != key { out.insert(b, true) }
+    }
+    out
+}
