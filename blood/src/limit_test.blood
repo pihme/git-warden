@@ -1,0 +1,33 @@
+namespace warden
+
+test "limit_write keeps output up to max and flags overflow" {
+    let b = LimitBuffer { max: 8 }
+    limit_write(mut b, "hello ")
+    limit_write(mut b, "world")
+    assert b.buf == "hello "
+    assert b.overflow
+    limit_write(mut b, "x")
+    assert b.buf == "hello "
+}
+
+test "limit_write appends while under max" {
+    let b = LimitBuffer { max: 20 }
+    limit_write(mut b, "hello ")
+    limit_write(mut b, "world")
+    assert b.buf == "hello world"
+    assert !b.overflow
+}
+
+test "tail_write keeps the last max bytes" {
+    let b = TailBuffer { max: 5 }
+    tail_write(mut b, "hello ")
+    tail_write(mut b, "world")
+    assert b.buf == "world"
+}
+
+test "tail_write cuts at a char boundary" {
+    let b = TailBuffer { max: 4 }
+    tail_write(mut b, "café au lait")
+    // last 4 bytes, floor to a char boundary
+    assert b.buf.len() <= 4
+}

@@ -1,0 +1,38 @@
+namespace warden
+
+/// OutputLimit bounds the output the guards keep from a program they start
+/// (REQ-PG-050/051; REQ-BG-115/116/117).
+pub const OutputLimit: u64 = 1 << 20
+
+/// LimitBuffer keeps output up to max bytes; beyond that it remembers the
+/// overflow, so the output must not be evaluated.
+pub struct LimitBuffer {
+    pub max: u64 = 0
+    pub buf: str = ""
+    pub overflow: bool = false
+}
+
+/// limit_write appends p, or marks overflow once max would be exceeded.
+pub fn limit_write(mut b: LimitBuffer, p: str) -> () {
+    if b.overflow { return }
+    if b.buf.len() + p.len() > b.max {
+        b.overflow = true
+        return
+    }
+    b.buf.push(p)
+}
+
+/// TailBuffer keeps the last max bytes of output that is only shown or logged.
+pub struct TailBuffer {
+    pub max: u64 = 0
+    pub buf: str = ""
+}
+
+/// tail_write appends p and keeps only the last max bytes (at a char boundary).
+pub fn tail_write(mut b: TailBuffer, p: str) -> () {
+    b.buf.push(p)
+    if b.buf.len() > b.max {
+        let start = b.buf.floor_char_boundary(b.buf.len() - b.max)
+        b.buf = b.buf[start..].clone()
+    }
+}
