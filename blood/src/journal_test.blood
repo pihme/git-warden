@@ -81,3 +81,20 @@ test "entry json round-trips" {
     assert e2.findings.len() == 1
     assert e2.findings[0].rule == "PATH-RED"
 }
+
+test "append_entry and read_entries round-trip through a file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("journal")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        let f = "${dir}/push.jsonl"
+        append_entry(f.clone(), Entry { event: EventPush.clone(), repo: "r", verdict: "yellow", time: 100 })?
+        append_entry(f.clone(), Entry { event: EventApprove.clone(), repo: "r", ref_name: "refs/heads/main", sha: "aaa" })?
+        let entries = read_entries(f)?
+        assert entries.len() == 2
+        assert entries[0].event == "push"
+        assert entries[0].verdict == "yellow"
+        assert entries[1].event == "approve"
+        assert entries[1].sha == "aaa"
+    }
+}
