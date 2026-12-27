@@ -1,0 +1,25 @@
+namespace warden
+
+/// check_rules fails when no rule of the repo is enabled: the guard refuses to
+/// forward pushes unchecked.
+pub fn check_rules(cfg: Config, repo_name: str) -> () fails { ConfigError } {
+    for (_, r) in cfg.rules.entries() {
+        if r.enabled { return () }
+    }
+    fail ConfigError { message: "repo ${repo_name}: no rule is enabled; refusing to forward pushes unchecked" }
+}
+
+/// describe_gitleaks formats the gitleaks summary for a preflight line.
+pub fn describe_gitleaks(m: Map<str, str>) -> str {
+    if m.len() == 0 {
+        return ", gitleaks not needed (CONTENT-SECRET disabled everywhere)"
+    }
+    let parts = Vec.new()
+    for (bin, v) in m.entries() {
+        parts.push("${v} (${bin})")
+    }
+    parts.sort_by { (a, b) -> Ordering => a.cmp(b) }
+    let out = ", gitleaks ".clone()
+    out.push(std.text.join(parts, ", "))
+    out
+}

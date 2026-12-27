@@ -1,0 +1,25 @@
+namespace warden
+
+test "check_rules fails when no rule is enabled" {
+    let cfg = Config { rules: Map.new() }
+    let refused = try {
+        check_rules(cfg, "r")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "check_rules passes when a rule is enabled" {
+    let r = Rule { id: "REF-DELETE", enabled: true }
+    let m = Map.new<str, Rule>()
+    m.insert("REF-DELETE", r)
+    let cfg = Config { rules: m }
+    check_rules(cfg, "r")?
+}
+
+test "describe_gitleaks formats the summary" {
+    assert describe_gitleaks(Map.new<str, str>()) == ", gitleaks not needed (CONTENT-SECRET disabled everywhere)"
+    let m = Map.new<str, str>()
+    m.insert("/bin/gitleaks", "8.30.1")
+    assert describe_gitleaks(m) == ", gitleaks 8.30.1 (/bin/gitleaks)"
+}
