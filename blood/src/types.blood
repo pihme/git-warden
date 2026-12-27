@@ -1,7 +1,7 @@
 namespace warden
 
 /// Kind is the kind of a ref change, computed against the remote's state.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Kind {
     Create
     Delete
@@ -75,6 +75,7 @@ pub struct RefDelta {
 }
 
 /// Update is one ref update of a push (the standalone form the journal stores).
+@derive(std.Json)
 pub struct Update {
     pub ref_name: str = ""
     pub old_oid: str = ""
@@ -98,6 +99,7 @@ pub struct Delta {
 }
 
 /// Finding is one rule hit.
+@derive(std.Json)
 pub struct Finding {
     pub rule: str = ""
     pub color: Color = Color.Green

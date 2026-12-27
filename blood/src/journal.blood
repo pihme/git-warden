@@ -14,12 +14,14 @@ pub const ReasonInternalError: str = "internal_error"
 pub const ReasonRemoteMoved: str = "remote_moved_since_approval"
 
 /// RefSHA is one approved ref update.
+@derive(std.Json)
 pub struct RefSHA {
     pub ref_name: str = ""
     pub sha: str = ""
 }
 
 /// Entry is one line of push.jsonl.
+@derive(std.Json)
 pub struct Entry {
     pub time: i64 = 0
     pub event: str = ""
@@ -43,6 +45,13 @@ pub struct Entry {
     pub push: str = ""
     pub by: str = ""
 }
+
+/// entry_to_json serialises an entry (std.json; snake_case keys, unix-second
+/// time and enum-case colors — see README deviations).
+pub fn entry_to_json(e: Entry) -> str { std.json.encode(e) }
+
+/// entry_from_json deserialises one entry.
+pub fn entry_from_json(s: str) -> Entry fails { std.json.Bad } { std.json.decode(s)? }
 
 /// last_end is the index of the last approve or reset of repo, or -1.
 fn last_end(entries: [Entry], repo: str) -> i64 {

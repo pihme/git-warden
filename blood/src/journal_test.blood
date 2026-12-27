@@ -60,3 +60,24 @@ test "find_rejected is ambiguous when two SHAs share a prefix" {
     assert me.is_none()
     assert ambiguous_rejected_prefix(entries, "r", "refs/heads/main", "dead")
 }
+
+test "entry json round-trips" {
+    let e = Entry {
+        event: EventPush.clone(),
+        repo: "r",
+        verdict: "yellow",
+        time: 12345,
+        updates: [Update { ref_name: "refs/heads/main", new_oid: "abc", kind: Kind.Create }],
+        findings: [Finding { rule: "PATH-RED", color: Color.Red, path: "x" }],
+    }
+    let s = entry_to_json(e.clone())
+    let e2 = entry_from_json(s)?
+    assert e2.event == "push"
+    assert e2.repo == "r"
+    assert e2.verdict == "yellow"
+    assert e2.time == 12345
+    assert e2.updates.len() == 1
+    assert e2.updates[0].ref_name == "refs/heads/main"
+    assert e2.findings.len() == 1
+    assert e2.findings[0].rule == "PATH-RED"
+}

@@ -1,7 +1,7 @@
 namespace warden
 
 /// Color is the level of a finding: red > yellow > green.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Color {
     Red
     Yellow
