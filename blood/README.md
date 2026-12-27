@@ -49,6 +49,10 @@ All in the `warden` namespace under `src/`, with `blood test` green (42 tests):
   forwarded/allowed non-ff/tag-move/delete), and `remote_message`.
 - `hook.blood` — `parse_updates`, the agent-facing message constants,
   `short_sha`, `missing_objects`.
+- `bundle.blood` — `bundle_refs`, `abs_under`, `write_bundle` (red pushes stored
+  as `git bundle`s).
+- `human.blood` — `approve_entry`, `is_hex_sha`, `normalize_ref` (the human
+  approval decision).
 - `backupguard.blood` — `Defaults`/`Repo`, `valid_version`, `excluded`, and
   the pure YAML parsing of `defaults.yaml`/`backup.yaml`.
 - `everref.blood` — `parse_everref_version`, `major_version`, `last_lines`,
