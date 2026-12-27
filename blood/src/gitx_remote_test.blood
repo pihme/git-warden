@@ -1,0 +1,25 @@
+namespace warden
+
+test "parse_ls_remote reads refs and the symref head" {
+    let out = "ref: refs/heads/main\tHEAD\nabc123\trefs/heads/main\ndef456\trefs/tags/v1\nxyz789\trefs/heads/main^{}\n"
+    let rr = parse_ls_remote(out)
+    assert rr.head == "refs/heads/main"
+    assert (rr.refs.lookup("refs/heads/main") ?? "") == "abc123"
+    assert (rr.refs.lookup("refs/tags/v1") ?? "") == "def456"
+    assert !rr.refs.contains("refs/heads/main^{}")
+    assert !rr.refs.contains("HEAD")
+}
+
+test "ssh_command keeps the credential as a file reference" {
+    let cmd = ssh_command("/keys/id_rsa", "/wall/known_hosts")
+    assert cmd.contains("-i '/keys/id_rsa'")
+    assert cmd.contains("UserKnownHostsFile='/wall/known_hosts'")
+    assert cmd.contains("StrictHostKeyChecking=yes")
+}
+
+test "https_credential_helper reads the token file at use time" {
+    let h = https_credential_helper("x-access-token", "/wall/token")
+    assert h.contains("cat '/wall/token'")
+    assert h.contains("username=%s")
+    assert h.contains("x-access-token")
+}

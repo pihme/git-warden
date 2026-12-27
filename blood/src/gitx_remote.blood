@@ -1,0 +1,56 @@
+namespace warden
+
+/// RemoteRefs is the result of ls-remote.
+pub struct RemoteRefs {
+    pub refs: Map<str, str> = Map.new()
+    pub head: str = ""
+}
+
+/// parse_ls_remote parses the output of git ls-remote --symref.
+pub fn parse_ls_remote(out: str) -> RemoteRefs {
+    let rr = RemoteRefs {}
+    for line in split_lines(out) {
+        match find_opt(line, "\t") {
+            .None => continue
+            .Some(_) => {
+                let (oid, name) = cut_once(line.clone(), "\t")
+                if oid.starts_with("ref: ") {
+                    if name == "HEAD" { rr.head = oid[5..].clone() }
+                    continue
+                }
+                if name.ends_with("^{}") || name == "HEAD" { continue }
+                rr.refs.insert(name, oid)
+            }
+        }
+    }
+    rr
+}
+
+/// DefaultTokenUser is the user name sent with an HTTPS token unless
+/// credential_username sets another one.
+pub const DefaultTokenUser: str = "x-access-token"
+
+/// ssh_command builds the GIT_SSH_COMMAND for an SSH remote. The credential is
+/// a file reference only; its content is never put on the command line.
+pub fn ssh_command(credential: str, known_hosts: str) -> str {
+    let cmd = "ssh -F none -i ".clone()
+    cmd.push(shell_quote(credential))
+    cmd.push(" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes")
+    if known_hosts != "" {
+        cmd.push(" -o UserKnownHostsFile=")
+        cmd.push(shell_quote(known_hosts))
+        cmd.push(" -o GlobalKnownHostsFile=/dev/null")
+    }
+    cmd
+}
+
+/// https_credential_helper builds the inline credential helper that reads the
+/// token file when git asks. The token content is never put on a command line.
+pub fn https_credential_helper(user: str, credential: str) -> str {
+    let h = "!f() { test \"$1\" = get || exit 0; printf 'username=%s\\n' ".clone()
+    h.push(shell_quote(user))
+    h.push("; printf 'password=%s\\n' \"$(cat ")
+    h.push(shell_quote(credential))
+    h.push(")\"; }; f")
+    h
+}
