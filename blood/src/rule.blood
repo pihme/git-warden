@@ -23,6 +23,9 @@ pub struct Rule {
     pub max_deleted_files: i64 = 0
     pub max_deleted_share: i64 = 0
     pub min_lines: i64 = 0
+    pub max_pushes: i64 = 0
+    pub max_yellow: i64 = 0
+    pub window: i64 = 0
 }
 
 /// compile_pattern compiles a rule pattern for whole-input matching. The Go

@@ -1,0 +1,67 @@
+namespace warden
+
+test "load_merged applies builtin defaults" {
+    let wall = "agent:\n  name: test-agent\n"
+    let cfg = load_merged(wall, "", "")?
+    let rc = rule(cfg, "REF-COUNT")
+    assert rc.enabled
+    assert rc.color == Color.Red
+    assert rc.max_refs == 10
+    let blob = rule(cfg, "CONTENT-BLOB")
+    assert blob.min_base64 == 200
+    assert blob.min_hex == 100
+    let back = rule(cfg, "META-BACKDATED")
+    assert back.max_age == 86400
+}
+
+test "load_merged requires agent.name" {
+    let refused = try {
+        load_merged("", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "load_merged merges a repo layer and requires a remote" {
+    let wall = "agent:\n  name: test-agent\n"
+    let no_remote = try {
+        load_merged(wall, "pages_branch: docs\n", "myrepo")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert no_remote
+
+    let repo = "remote: /tmp/upstream\npages_branch: docs\n"
+    let cfg = load_merged(wall, repo, "myrepo")?
+    assert cfg.pages_branch == "docs"
+}
+
+test "load_merged overrides a rule and appends match patterns" {
+    let wall = "agent:\n  name: test-agent\nrules:\n  PATH-RED:\n    match:\n      - 'custom/.*'\n"
+    let cfg = load_merged(wall, "", "")?
+    let r = rule(cfg, "PATH-RED")
+    assert r.enabled
+    // builtin PATH-RED patterns still match, and the appended one does too
+    assert matches(r, "custom/file")
+    assert matches(r, ".github/workflows/ci.yml")
+    // case-insensitive AGENTS.md pattern from the builtin defaults
+    assert matches(r, "docs/agents.md")
+    assert !matches(r, "src/main.go")
+}
+
+test "load_merged unknown rule in a non-builtin layer is an error" {
+    let wall = "agent:\n  name: test-agent\nrules:\n  NOT-A-RULE: {color: red}\n"
+    let refused = try {
+        load_merged(wall, "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "load_merged unknown limit key is an error" {
+    let wall = "agent:\n  name: test-agent\nrules:\n  REF-COUNT: {max_refs: 10, bogus: 1}\n"
+    let refused = try {
+        load_merged(wall, "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
