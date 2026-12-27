@@ -1,0 +1,17 @@
+namespace warden
+
+/// Config is the merged configuration the decision core reads. The full YAML
+/// loader (three layers + merge) is ported in config_load.blood.
+pub struct Config {
+    pub pages_branch: str = ""
+    pub rules: Map<str, Rule> = Map.new()
+}
+
+/// rule returns the rule with the given ID, or a disabled rule for unknown IDs
+/// (mirrors config.Config.Rule in Go).
+pub fn rule(cfg: Config, id: str) -> Rule {
+    match cfg.rules.lookup(id) {
+        .Some(r) => r
+        .None => Rule { id: id.clone(), enabled: false }
+    }
+}

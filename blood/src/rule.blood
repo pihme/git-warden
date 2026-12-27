@@ -1,0 +1,75 @@
+namespace warden
+
+/// Rule is one rule with its compiled patterns and the limits the decision
+/// core reads. Zero is a real value for lookback, min_lines and max_skew.
+pub struct Rule {
+    pub id: str = ""
+    pub enabled: bool = false
+    pub color: Color = Color.Green
+    pub match_pats: Vec<regex.Matcher> = []
+    pub allow: Vec<regex.Matcher> = []
+    pub deny: Vec<regex.Matcher> = []
+    pub max_refs: i64 = 0
+    pub min_base64: i64 = 0
+    pub min_hex: i64 = 0
+    pub lookback: i64 = 0
+    pub max_age: i64 = 0
+    pub max_skew: i64 = 0
+    pub max_files: i64 = 0
+    pub max_lines: i64 = 0
+    pub max_bytes: i64 = 0
+    pub max_file_bytes: i64 = 0
+    pub max_commits: i64 = 0
+    pub max_deleted_files: i64 = 0
+    pub max_deleted_share: i64 = 0
+    pub min_lines: i64 = 0
+}
+
+/// compile_pattern compiles a rule pattern for whole-input matching. The Go
+/// original anchors every pattern as `^(?:…)$`; Blood's `matches` is already a
+/// whole-input test, so no wrapper is needed.
+pub fn compile_pattern(p: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(p, regex.CompileOptions {})?
+}
+
+/// match_any reports whether any matcher matches the whole subject.
+pub fn match_any(ms: [regex.Matcher], s: str) -> bool {
+    for m in ms {
+        if m.matches(s) { return true }
+    }
+    false
+}
+
+/// fires decides one subject: deny always fires, otherwise the rule fires when
+/// triggered and no allow entry matches. A disabled rule never fires.
+pub fn fires(r: Rule, subject: str, triggered: bool) -> bool {
+    fires_rule(r.enabled, r.allow.view_of(), r.deny.view_of(), subject, triggered)
+}
+
+/// allowed reports whether subject is exempted by allow (and not kept in by deny).
+pub fn allowed(r: Rule, subject: str) -> bool {
+    allowed_rule(r.enabled, r.allow.view_of(), r.deny.view_of(), subject)
+}
+
+/// matches reports whether subject matches the rule's match list.
+pub fn matches(r: Rule, subject: str) -> bool {
+    matches_rule(r.match_pats.view_of(), subject)
+}
+
+/// fires_rule is the slice-taking form of `fires`, used inside the evaluator
+/// where the rule is read as a view.
+pub fn fires_rule(enabled: bool, allow: [regex.Matcher], deny: [regex.Matcher], subject: str, triggered: bool) -> bool {
+    if !enabled { return false }
+    if match_any(deny, subject) { return true }
+    triggered && !match_any(allow, subject)
+}
+
+/// allowed_rule is the slice-taking form of `allowed`.
+pub fn allowed_rule(enabled: bool, allow: [regex.Matcher], deny: [regex.Matcher], subject: str) -> bool {
+    enabled && match_any(allow, subject) && !match_any(deny, subject)
+}
+
+/// matches_rule is the slice-taking form of `matches`.
+pub fn matches_rule(match_pats: [regex.Matcher], subject: str) -> bool {
+    match_any(match_pats, subject)
+}

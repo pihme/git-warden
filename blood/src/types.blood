@@ -1,0 +1,130 @@
+namespace warden
+
+/// Kind is the kind of a ref change, computed against the remote's state.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Create
+    Delete
+    FF
+    NonFF
+    TagMove
+    Noop
+}
+
+/// Commit is the metadata of one commit. Times are unix seconds (the Go code
+/// uses time.Time; seconds are enough for the decision logic's comparisons).
+pub struct Commit {
+    pub oid: str = ""
+    pub parents: Vec<str> = []
+    pub author: i64 = 0
+    pub committer: i64 = 0
+    pub signed: bool = false
+    pub message: str = ""
+}
+
+/// Line is one added line of the cumulative diff.
+pub struct Line {
+    pub no: i64 = 0
+    pub text: str = ""
+}
+
+/// FileChange is one entry of the cumulative diff. Status is one of the ASCII
+/// letters A, M, D, R, T (C is treated as A upstream).
+pub struct FileChange {
+    pub status: str = ""
+    pub path: str = ""
+    pub old_path: str = ""
+    pub old_mode: str = ""
+    pub new_mode: str = ""
+    pub old_blob: str = ""
+    pub new_blob: str = ""
+    pub added: i64 = 0
+    pub deleted: i64 = 0
+    pub binary: bool = false
+    pub new_size: i64 = 0
+    pub lines: Vec<Line> = []
+    pub old_lines: i64 = 0
+    pub old_lines_ok: bool = false
+}
+
+/// paths returns the names a change is checked under (both names for a rename).
+pub fn paths(fc: FileChange) -> Vec<str> {
+    if fc.old_path != "" && fc.old_path != fc.path {
+        return [fc.old_path.clone(), fc.path.clone()].to_vec()
+    }
+    [fc.path.clone()].to_vec()
+}
+
+/// RefDelta is the normalised change of one ref (the Update fields are
+/// flattened in for the decision core).
+pub struct RefDelta {
+    pub ref_name: str = ""
+    pub old_oid: str = ""
+    pub new_oid: str = ""
+    pub kind: Kind = Kind.Noop
+    pub old_commit: str = ""
+    pub new_commit: str = ""
+    pub base: str = ""
+    pub files: Vec<FileChange> = []
+    pub commits: Vec<Commit> = []
+    pub hosts_read: bool = false
+    pub hosts_in_tree: Map<str, bool> = Map.new()
+    pub lookback_read: bool = false
+    pub signed_history: bool = false
+    pub new_bytes: i64 = 0
+}
+
+pub fn is_branch(rd: RefDelta) -> bool { rd.ref_name.starts_with("refs/heads/") }
+
+pub fn is_tag(rd: RefDelta) -> bool { rd.ref_name.starts_with("refs/tags/") }
+
+/// Delta is a normalised push, enough for the decision core.
+pub struct Delta {
+    pub refs: Vec<RefDelta> = []
+    pub commits: Vec<Commit> = []
+    pub remote: Map<str, str> = Map.new()
+    pub default_branch: str = ""
+    pub now: i64 = 0
+    pub parent_committer: Map<str, i64> = Map.new()
+}
+
+/// Finding is one rule hit.
+pub struct Finding {
+    pub rule: str = ""
+    pub color: Color = Color.Green
+    pub ref_name: str = ""
+    pub path: str = ""
+    pub line: i64 = 0
+    pub commit: str = ""
+    pub message: str = ""
+}
+
+/// Result is the outcome of evaluate.
+pub struct Result {
+    pub findings: Vec<Finding> = []
+    /// allowed records ref rules that were triggered but exempted by allow,
+    /// per rule ID and ref. Only these refs may be forwarded with a lease.
+    pub allowed: Map<str, Set<str>> = Map.new()
+}
+
+/// is_allowed reports whether rule was triggered for ref and exempted by allow.
+pub fn is_allowed(r: Result, rule: str, ref_name: str) -> bool {
+    match r.allowed.lookup(rule) {
+        .Some(refs) => refs.contains(ref_name)
+        .None => false
+    }
+}
+
+/// verdict is the worst color of the findings, green if there are none.
+pub fn verdict(findings: [Finding]) -> Color {
+    let v = Color.Green
+    for f in findings {
+        if worse(f.color, v) { v = f.color }
+    }
+    v
+}
+
+/// short returns the first 12 characters of an object id.
+pub fn short(oid: str) -> str {
+    if oid.len() > 12 { oid[0..12].clone() } else { oid.clone() }
+}

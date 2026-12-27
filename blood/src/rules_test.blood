@@ -1,0 +1,109 @@
+namespace warden
+
+fn mk_rule(id: str, color: Color) -> Rule {
+    Rule { id: id.clone(), enabled: true, color: color }
+}
+
+fn cfg_with(rules: [Rule]) -> Config {
+    let m = Map.new<str, Rule>()
+    for r in rules {
+        m.insert(r.id.clone(), r.clone())
+    }
+    Config { rules: m }
+}
+
+test "verdict returns worst color" {
+    let findings = [
+        Finding { rule: "A", color: Color.Yellow },
+        Finding { rule: "B", color: Color.Red },
+        Finding { rule: "C", color: Color.Yellow },
+    ]
+    assert verdict(findings) == Color.Red
+}
+
+test "verdict empty is green" {
+    assert verdict([]) == Color.Green
+}
+
+test "invisible detects bidi and BOM" {
+    assert invisible(0x202A)
+    assert invisible(0xFEFF)
+    assert !invisible(0x41)
+}
+
+test "long_literal prefers hex over base64" {
+    let (k1, n1) = long_literal("abcd1234", 3, 5)
+    assert k1 == "hex"
+    assert n1 == 8
+}
+
+test "long_literal detects base64 with padding" {
+    let (k2, n2) = long_literal("ab==", 3, 5)
+    assert k2 == "base64"
+    assert n2 == 4
+}
+
+test "REF-DELETE fires for a deleted branch" {
+    let cfg = cfg_with([mk_rule("REF-DELETE", Color.Red)])
+    let d = Delta {
+        refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.Delete }],
+    }
+    let res = evaluate(cfg, d)?
+    assert res.findings.len() == 1
+    assert res.findings[0].rule == "REF-DELETE"
+    assert verdict(res.findings.view_of()) == Color.Red
+}
+
+test "REF-NAMESPACE fires for a ref outside heads and tags" {
+    let cfg = cfg_with([mk_rule("REF-NAMESPACE", Color.Red)])
+    let d = Delta {
+        refs: [RefDelta { ref_name: "refs/weird/thing", kind: Kind.Create }],
+    }
+    let res = evaluate(cfg, d)?
+    assert res.findings.len() == 1
+    assert res.findings[0].rule == "REF-NAMESPACE"
+}
+
+test "PATH-RED matches a CI workflow path" {
+    let r = Rule {
+        id: "PATH-RED",
+        enabled: true,
+        color: Color.Red,
+        match_pats: [compile_pattern("\\.github/workflows/.*")?],
+    }
+    let cfg = cfg_with([r])
+    let fc = FileChange { status: "A", path: ".github/workflows/ci.yml" }
+    let d = Delta {
+        refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.Create, files: [fc] }],
+    }
+    let res = evaluate(cfg, d)?
+    assert res.findings.len() == 1
+    assert res.findings[0].rule == "PATH-RED"
+    assert res.findings[0].path == ".github/workflows/ci.yml"
+}
+
+test "CONTENT-INVISIBLE fires on a zero-width character" {
+    let cfg = cfg_with([mk_rule("CONTENT-INVISIBLE", Color.Red)])
+    let fc = FileChange {
+        status: "A",
+        path: "a.txt",
+        lines: [Line { no: 1, text: "hello\u{200B}world" }],
+    }
+    let d = Delta {
+        refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.Create, files: [fc] }],
+    }
+    let res = evaluate(cfg, d)?
+    assert res.findings.len() == 1
+    assert res.findings[0].rule == "CONTENT-INVISIBLE"
+}
+
+test "MODE-EXEC fires when a file becomes executable" {
+    let cfg = cfg_with([mk_rule("MODE-EXEC", Color.Yellow)])
+    let fc = FileChange { status: "M", path: "run.sh", old_mode: "100644", new_mode: "100755" }
+    let d = Delta {
+        refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, files: [fc] }],
+    }
+    let res = evaluate(cfg, d)?
+    assert res.findings.len() == 1
+    assert res.findings[0].rule == "MODE-EXEC"
+}
