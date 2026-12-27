@@ -54,3 +54,22 @@ pub fn https_credential_helper(user: str, credential: str) -> str {
     h.push(")\"; }; f")
     h
 }
+
+/// list_refs runs git ls-remote --symref.
+pub fn list_refs(g: Git, url: str) -> RemoteRefs needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = run(g, ["ls-remote", "--symref", url.clone()])?
+    parse_ls_remote(out)
+}
+
+/// fetch_objects fetches the given oids without updating any ref or FETCH_HEAD.
+pub fn fetch_objects(g: Git, url: str, oids: [str]) -> () needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    if oids.len() == 0 { return () }
+    let args = Vec.new()
+    for a in ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules"] {
+        args.push(a.clone())
+    }
+    args.push(url.clone())
+    for o in oids { args.push(o.clone()) }
+    run(g, args.view_of())?
+    ()
+}
