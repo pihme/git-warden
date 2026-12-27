@@ -42,12 +42,23 @@ So the claim is **partly true, and over-stated**:
 - **True:** fast, precise feedback genuinely helps agents, because agents work
   by trial-and-error and cheap iterations let them converge. Every sub-agent
   used `blood check`/`blood test` to drive their loop.
-- **Over-stated:** fast feedback does not *teach* the language. The sub-agents
-  succeeded because of **`CONTEXT.md` + the `blood-ported/` reference**, not
-  because the compiler is fast. The ownership model (views, `move`, affine
-  `str`, linear cleanup) is not discoverable from an error message — it must be
-  *given* to the agent up front. Fast feedback fixes mistakes; curated context
-  prevents them.
+- **Over-stated:** fast feedback does not *teach* the language — but that is
+  not a gap, because **the docs ship with the toolchain**: `blood guide` has 16
+  topics (`language`, `ownership`, `effects`, `std`, `bytes`, `traps`, …), each
+  reachable by `blood guide <topic>`. The ownership model *is* discoverable —
+  just not from an error message. An agent can self-serve it: `blood guide
+  ownership` then iterate with `blood check`. My `CONTEXT.md` was a **distilled
+  shortcut** (the ~10 facts that bite, plus `blood-ported/` as working example
+  code), not a requirement — the sub-agents *could* have run `blood guide`
+  themselves; I pre-digested it so they wouldn't have to. So the honest
+  picture is that Blood's learnability is genuinely good — in-toolchain docs
+  **and** fast precise feedback **and** actionable error hints — and my first
+  pass under-credited that. The one caveat that survives: the docs being
+  present is not the same as the model being easy. `ownership` is a dense wall
+  of rules (borrows, `move`/`mut`, the clone ladder, linear cleanup); an agent
+  still has to internalise it, and no feedback speed removes that. The tooling
+  is a real strength; the *model* is the hard part, and that is a language
+  property, not a tooling gap.
 - **The real frictions were coordination, not feedback speed:**
   1. **Shared package breaks isolation.** Each sub-agent ran `blood test` on
      the whole package, so another ticket's half-written file made their run
@@ -63,8 +74,9 @@ So the claim is **partly true, and over-stated**:
 productivity. It is a genuine advantage over slow toolchains, but "fast
 feedback = ideal for agents" mistakes cheap *iterations* for easy *semantics*.
 The binding constraints are the language's ownership/effect model (which needs
-curated context, not just errors) and the workflow's isolation (per-file
-checks, not one shared package), in that order.
+study — but the study material is in-toolchain via `blood guide`, so this is a
+fair cost, not a gap) and the workflow's isolation (per-file checks, not one
+shared package), in that order.
 
 ## Native vs. ported — what "write native Blood" changed
 
