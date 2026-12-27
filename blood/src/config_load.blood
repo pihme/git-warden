@@ -547,7 +547,7 @@ pub fn build_config(m: Merged, repo_name: str) -> Config fails { ConfigError } {
         if m.remote == "" {
             fail ConfigError { message: "repos/${repo_name}/warden.yaml: remote is required" }
         }
-        check_remote(m.remote.clone(), m.credential.clone(), m.credential_user.clone(), m.known_hosts.clone())?
+        check_remote(m.remote, m.credential, m.credential_user, m.known_hosts)?
     }
     let cfg = Config { pages_branch: m.pages_branch.clone(), rules: Map.new() }
     for id in m.order {

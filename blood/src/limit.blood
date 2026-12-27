@@ -5,10 +5,12 @@ namespace warden
 pub const OutputLimit: u64 = 1 << 20
 
 /// LimitBuffer keeps output up to max bytes; beyond that it remembers the
-/// overflow, so the output must not be evaluated.
+/// overflow, so the output must not be evaluated. The backing store is
+/// std.bytes.Bytes (Blood's native byte buffer) rather than str, so it is
+/// byte-precise like Go's []byte and never has to cut at a char boundary.
 pub struct LimitBuffer {
     pub max: u64 = 0
-    pub buf: str = ""
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
     pub overflow: bool = false
 }
 
@@ -19,20 +21,27 @@ pub fn limit_write(mut b: LimitBuffer, p: str) -> () {
         b.overflow = true
         return
     }
-    b.buf.push(p)
+    b.buf.push_str(p)
 }
 
 /// TailBuffer keeps the last max bytes of output that is only shown or logged.
 pub struct TailBuffer {
     pub max: u64 = 0
-    pub buf: str = ""
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-/// tail_write appends p and keeps only the last max bytes (at a char boundary).
+/// tail_write appends p and keeps only the last max bytes.
 pub fn tail_write(mut b: TailBuffer, p: str) -> () {
-    b.buf.push(p)
+    b.buf.push_str(p)
     if b.buf.len() > b.max {
-        let start = b.buf.floor_char_boundary(b.buf.len() - b.max)
-        b.buf = b.buf[start..].clone()
+        let start = b.buf.len() - b.max
+        let tail = b.buf.view_of()[start..].to_vec()
+        b.buf.clear()
+        b.buf.push_bytes(tail.view_of())
     }
+}
+
+/// tail_text returns the kept tail as text.
+pub fn tail_text_of(b: TailBuffer) -> str fails { std.Malformed } {
+    b.buf.to_str()?
 }

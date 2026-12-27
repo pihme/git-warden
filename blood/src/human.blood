@@ -19,13 +19,13 @@ pub fn normalize_ref(ref_name: str) -> str {
 /// repo. It finds the rejected push, records its lease (old OID) and the rule
 /// IDs it was rejected for, or fails when the SHA is ambiguous or unknown.
 pub fn approve_entry(entries: [Entry], repo: str, ref_name: str, sha: str, by: str, now: i64) -> Entry fails { ConfigError } {
-    let ref_norm = normalize_ref(ref_name.clone())
-    let sha_norm = std.text.ascii_lower_str(sha.clone())
-    if !is_hex_sha(sha_norm.clone()) {
+    let ref_norm = normalize_ref(ref_name)
+    let sha_norm = std.text.ascii_lower_str(sha)
+    if !is_hex_sha(sha_norm) {
         fail ConfigError { message: "not a SHA: ${sha}" }
     }
     let e = Entry { time: now, event: EventApprove.clone(), repo: repo.clone(), ref_name: ref_norm.clone(), by: by.clone() }
-    let (push, full) = find_rejected(entries, repo.clone(), ref_norm.clone(), sha_norm.clone())
+    let (push, full) = find_rejected(entries, repo, ref_norm, sha_norm)
     match push {
         .Some(p) => {
             e.sha = full.clone()
@@ -47,7 +47,7 @@ pub fn approve_entry(entries: [Entry], repo: str, ref_name: str, sha: str, by: s
             e
         }
         .None => {
-            if ambiguous_rejected_prefix(entries, repo.clone(), ref_norm.clone(), sha_norm.clone()) {
+            if ambiguous_rejected_prefix(entries, repo, ref_norm, sha_norm) {
                 fail ConfigError { message: "ambiguous SHA prefix ${sha} for ${ref_norm}; give more digits" }
             }
             if sha_norm.len() == 40 || sha_norm.len() == 64 {

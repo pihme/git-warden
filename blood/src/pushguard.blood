@@ -126,7 +126,7 @@ pub fn forward_args(url: str, atomic: bool, refs: [RefDelta], admitted: [Admissi
         if rd.kind == Kind.Noop { continue }
         match lease_rule(rd.kind) {
             .Some(rule) => match by_ref.lookup(rd.ref_name.clone()) {
-                .Some(a) => if a.decision == Decision.Forward || is_allowed(res.clone(), rule.clone(), rd.ref_name.clone()) {
+                .Some(a) => if a.decision == Decision.Forward || is_allowed(res, rule, rd.ref_name) {
                     opts.push("--force-with-lease=${rd.ref_name}:${a.lease}")
                 }
                 .None => {}
@@ -141,9 +141,9 @@ pub fn forward_args(url: str, atomic: bool, refs: [RefDelta], admitted: [Admissi
     }
     if specs.len() == 0 { return [] }
     let out = Vec.new()
-    for o in opts { out.push(o.clone()) }
+    for o in move opts { out.push(o) }
     out.push(url.clone())
-    for s in specs { out.push(s.clone()) }
+    for s in move specs { out.push(s) }
     out
 }
 

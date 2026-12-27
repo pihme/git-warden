@@ -46,13 +46,13 @@ pub fn parse_backup_repo(name: str, data: str) -> Repo fails { ConfigError } {
     let credential = opt_str(doc, root, "credential") ?? ""
     let credential_username = opt_str(doc, root, "credential_username") ?? ""
     let known_hosts = opt_str(doc, root, "known_hosts") ?? ""
-    check_remote(remote.clone(), credential.clone(), credential_username.clone(), known_hosts.clone())?
+    check_remote(remote, credential, credential_username, known_hosts)?
     let r = Repo {
         name: name.clone(),
-        remote: remote.clone(),
-        credential: credential.clone(),
-        credential_username: credential_username.clone(),
-        known_hosts: known_hosts.clone(),
+        remote: remote,
+        credential: credential,
+        credential_username: credential_username,
+        known_hosts: known_hosts,
     }
     for p in str_list(doc, root, "exclude_branches") {
         r.exclude_branches.push(compile_or(p)?)
