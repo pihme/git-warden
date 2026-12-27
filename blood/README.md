@@ -58,35 +58,46 @@ All in the `warden` namespace under `src/`, with `blood test` green (42 tests):
 - `everref.blood` — `parse_everref_version`, `major_version`, `last_lines`,
   `truncate`, `tail_text`. `notify.blood` — `quote_commits` and the
   `Untrusted` types.
+- `secret.blood` — `CONTENT-SECRET`: `run_program` (generic subprocess),
+  `parse_leaks`, `secret_scan`, `secret_findings` — tested against real
+  gitleaks 8.30.1.
+- `backup_run.blood` — `want_branches`, `parse_protected`, `count_event`; the
+  everref runner is tested against real git-everref v1.0.0.
+- `limit.blood` — `LimitBuffer`/`TailBuffer`. `preflight.blood` —
+  `check_rules`/`describe_gitleaks`. `gitx_remote.blood` — `parse_ls_remote`,
+  `ssh_command`, `https_credential_helper`.
 
 The full decision pipeline is wired end-to-end: `config` → `normalize` (real
-git) → `evaluate` → journal queries → `rate`/`streak` → `admit` →
-`forward_args`.
+git) → `evaluate` (incl. `CONTENT-SECRET`) → journal queries →
+`rate`/`streak` → `admit` → `forward_args`, plus the Backup Guard's branch
+selection and everref run.
 
 ## Not yet ported
 
-- `internal/rules/secret.go` (`CONTENT-SECRET`, the gitleaks subprocess) and
-  the `CONTENT-PAGES-SCRIPT` host lookups.
-- `gitx.RunBounded`/`LimitBuffer`/`TailBuffer` (bounded output) and the
-  `gitx.Remote` credential helpers.
-- `internal/journal` `Append`/`Read` file I/O and `flock`.
-- `internal/pushguard` `hook.Run` orchestration, `serve`, `human`, `replay`,
-  `preflight`, `bundle`, and `notify` command running.
-- `internal/backupguard` `preflight`, `bridge`, `run`.
+- The `CONTENT-PAGES-SCRIPT` host lookups.
+- `gitx.Remote` `ListRefs`/`FetchObjects` subprocess calls (the credential
+  helpers and `parse_ls_remote` are ported).
+- `internal/journal` `Append`/`Read` `flock` (read-modify-write instead).
+- `internal/pushguard` `hook.Run` orchestration glue, `serve` (HTTP), `replay`,
+  and `notify` command *running*.
+- `internal/backupguard` `ensureBridge`/`preflight` orchestration.
 - The two `cmd/` binaries.
 
-## Findings so far
+## Findings
 
-- Blood has no regex in `std`, but `pkg/regex`'s `Matcher.matches` is a
-  whole-input test, so git-warden's anchored patterns port 1:1 with no
-  `^(?:…)$` wrapper; the built-in `defaults.yaml` patterns (including `(?i)`)
-  all compile and match correctly.
+The full strengths-vs-friction writeup is in [`FINDINGS.md`](FINDINGS.md).
+Highlights:
+
+- `pkg/regex`'s `Matcher.matches` is a whole-input test, so git-warden's
+  anchored patterns port 1:1; the built-in `defaults.yaml` patterns (including
+  `(?i)`) all compile and match.
 - `str` is always valid UTF-8, so the Go `CONTENT-BINARY` "not valid UTF-8"
-  branch is unreachable here — a type-system verification benefit.
-- The effect system models the subprocess capability directly: the git wrapper
-  declares `needs { std.sys.Process }`, and config loading will need
-  `std.sys.Fs`.
-- Deviations, all documented in code: time is unix seconds (`i64`) rather than
-  `time.Time`/`time.Duration` (so finding messages print raw seconds), and the
-  journal's JSON encoding of colors/times is not yet byte-compatible with the
-  Go journal.
+  branch is unreachable here.
+- The effect system models subprocess/filesystem capability directly
+  (`needs { std.sys.Process }`, `needs { std.sys.Fs }`), and linear types force
+  fail-closed cleanup.
+- The cost is the `.clone()` tax, `view`/`move`/`mut` bookkeeping, verbose
+  `fails { … }` sets, and the missing `io.Reader`/`io.Writer`/`exec.Cmd`
+  idioms. Verdict: feasible, roughly an even trade for this I/O-bound program.
+- Deviations: time is unix seconds (`i64`) rather than `time.Time`, and the
+  journal JSON is not byte-compatible with Go's.
