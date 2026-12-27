@@ -1,0 +1,177 @@
+namespace warden
+
+/// t10_cfg builds a Config that carries a single rule (other rules resolve to
+/// their disabled default), so one rule can be exercised in isolation.
+fn t10_cfg(id: str, r: Rule) -> Config {
+    let m = Map.new<str, Rule>()
+    m.insert(id.clone(), r.clone())
+    Config { rules: m }
+}
+
+// ---- evaluate / verdict ----
+
+test "evaluate returns a red REF-DELETE for a deleted ref" {
+    let r = Rule { id: "REF-DELETE", enabled: true, color: Color.Red }
+    let cfg = t10_cfg("REF-DELETE", r)
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.Delete }] }
+    let fs = evaluate(cfg, d)?
+    assert fs.len() == 1
+    assert fs[0].rule == "REF-DELETE"
+    assert fs[0].color == Color.Red
+    assert verdict(fs) == Color.Red
+}
+
+test "evaluate is green for an empty delta" {
+    let cfg = t10_cfg("REF-DELETE", Rule { id: "REF-DELETE", enabled: true, color: Color.Red })
+    let fs = evaluate(cfg, Delta {})?
+    assert fs.len() == 0
+    assert verdict(fs) == Color.Green
+}
+
+test "evaluate dedups identical findings" {
+    let r = Rule { id: "PATH-RED", enabled: true, color: Color.Red, match_pats: [compile_pattern("x.txt")?] }
+    let cfg = t10_cfg("PATH-RED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.Create,
+        files: [
+            FileChange { status: "A", path: "x.txt", added: 1 },
+            FileChange { status: "A", path: "x.txt", added: 1 },
+        ],
+    }
+    let fs = evaluate(cfg, Delta { refs: [rd] })?
+    assert fs.len() == 1
+    assert fs[0].rule == "PATH-RED"
+    assert fs[0].path == "x.txt"
+}
+
+test "verdict is the worst color, green when none" {
+    assert verdict([Finding { color: Color.Yellow }]) == Color.Yellow
+    assert verdict([Finding { color: Color.Yellow }, Finding { color: Color.Red }]) == Color.Red
+    assert verdict([Finding { color: Color.Green }, Finding { color: Color.Yellow }]) == Color.Yellow
+    assert verdict([Finding { color: Color.Red }, Finding { color: Color.Green }]) == Color.Red
+}
+
+// ---- admit ----
+
+test "admit is Recheck when there is no open approval" {
+    let tips = Map.new<str, str>()
+    tips.insert("refs/heads/main", "1111111111111111111111111111111111111111")
+    let updates = [Update { ref_name: "refs/heads/main", new_oid: "2222222222222222222222222222222222222222" }]
+    let a = admit([], "r", updates, tips)
+    assert a.len() == 1
+    assert a[0].decision == Decision.Recheck
+    assert a[0].lease == "1111111111111111111111111111111111111111"
+}
+
+test "admit treats a missing ref as the zero OID" {
+    let updates = [Update { ref_name: "refs/heads/new", new_oid: "2222222222222222222222222222222222222222" }]
+    let a = admit([], "r", updates, Map.new<str, str>())
+    assert a.len() == 1
+    assert a[0].decision == Decision.Recheck
+    assert a[0].lease == ZeroOID
+}
+
+test "admit is Forward when the recorded lease matches the fresh tip" {
+    let entries = [Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "2222222222222222222222222222222222222222", old_oid: "1111111111111111111111111111111111111111" }]
+    let tips = Map.new<str, str>()
+    tips.insert("refs/heads/main", "1111111111111111111111111111111111111111")
+    let updates = [Update { ref_name: "refs/heads/main", new_oid: "2222222222222222222222222222222222222222" }]
+    let a = admit(entries, "r", updates, tips)
+    assert a[0].decision == Decision.Forward
+    assert a[0].lease == "1111111111111111111111111111111111111111"
+}
+
+test "admit is Stale when the lease differs from the fresh tip" {
+    let entries = [Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "2222222222222222222222222222222222222222", old_oid: "3333333333333333333333333333333333333333" }]
+    let tips = Map.new<str, str>()
+    tips.insert("refs/heads/main", "1111111111111111111111111111111111111111")
+    let updates = [Update { ref_name: "refs/heads/main", new_oid: "2222222222222222222222222222222222222222" }]
+    let a = admit(entries, "r", updates, tips)
+    assert a[0].decision == Decision.Stale
+    assert a[0].lease == "3333333333333333333333333333333333333333"
+}
+
+// ---- forward_args ----
+
+test "forward_args never uses --force" {
+    let refs = [RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, new_oid: "2222222222222222222222222222222222222222" }]
+    let admitted = [Admission { update: Update { ref_name: "refs/heads/main" }, decision: Decision.Forward, lease: "1111111111111111111111111111111111111111" }]
+    let args = forward_args("https://example.com/repo.git", true, refs, admitted, Config {})
+    assert args[0] == "push"
+    assert args[1] == "--porcelain"
+    assert args[2] == "--atomic"
+    assert args[3] == "https://example.com/repo.git"
+    assert args[4] == "2222222222222222222222222222222222222222:refs/heads/main"
+    for a in args {
+        assert a != "--force"
+        assert !a.starts_with("--force-with-lease")
+    }
+}
+
+test "forward_args leases a forwarded non-fast-forward" {
+    let refs = [RefDelta { ref_name: "refs/heads/main", kind: Kind.NonFF, new_oid: "2222222222222222222222222222222222222222" }]
+    let admitted = [Admission { update: Update { ref_name: "refs/heads/main" }, decision: Decision.Forward, lease: "1111111111111111111111111111111111111111" }]
+    let args = forward_args("u", false, refs, admitted, Config {})
+    assert args.len() == 5
+    assert args[2] == "--force-with-lease=refs/heads/main:1111111111111111111111111111111111111111"
+    assert args[4] == "2222222222222222222222222222222222222222:refs/heads/main"
+}
+
+test "forward_args emits a delete spec and lease for a forwarded delete" {
+    let refs = [RefDelta { ref_name: "refs/tags/v1", kind: Kind.Delete }]
+    let admitted = [Admission { update: Update { ref_name: "refs/tags/v1" }, decision: Decision.Forward, lease: "1111111111111111111111111111111111111111" }]
+    let args = forward_args("u", false, refs, admitted, Config {})
+    assert args[2] == "--force-with-lease=refs/tags/v1:1111111111111111111111111111111111111111"
+    assert args[4] == ":refs/tags/v1"
+}
+
+test "forward_args leases an allow-exempted rewrite without an approval" {
+    let r = Rule { id: "REF-NON-FF", enabled: true, color: Color.Red, allow: [compile_pattern("refs/heads/main")?] }
+    let cfg = t10_cfg("REF-NON-FF", r)
+    let refs = [RefDelta { ref_name: "refs/heads/main", kind: Kind.NonFF, new_oid: "2222222222222222222222222222222222222222" }]
+    let admitted = [Admission { update: Update { ref_name: "refs/heads/main" }, decision: Decision.Recheck, lease: "1111111111111111111111111111111111111111" }]
+    let args = forward_args("u", false, refs, admitted, cfg)
+    assert args[2] == "--force-with-lease=refs/heads/main:1111111111111111111111111111111111111111"
+}
+
+test "forward_args skips noop refs" {
+    let refs = [RefDelta { ref_name: "refs/heads/main", kind: Kind.Noop, new_oid: "2222222222222222222222222222222222222222" }]
+    let args = forward_args("u", false, refs, [], Config {})
+    assert args.len() == 0
+}
+
+// ---- parse_updates ----
+
+test "parse_updates reads old new ref lines" {
+    let u = parse_updates("0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\n")?
+    assert u.len() == 1
+    assert u[0].old_oid == ZeroOID
+    assert u[0].new_oid == "1111111111111111111111111111111111111111"
+    assert u[0].ref_name == "refs/heads/main"
+}
+
+test "parse_updates reads several updates and skips blank lines" {
+    let input = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\n\n0000000000000000000000000000000000000000 2222222222222222222222222222222222222222 refs/heads/dev\n"
+    let u = parse_updates(input)?
+    assert u.len() == 2
+    assert u[0].ref_name == "refs/heads/main"
+    assert u[1].ref_name == "refs/heads/dev"
+}
+
+test "parse_updates fails closed on a malformed line" {
+    let refused = try { parse_updates("only two\n")?; false } catch { EvalError { .. } => true }
+    assert refused
+    let refused2 = try { parse_updates("a b c d\n")?; false } catch { EvalError { .. } => true }
+    assert refused2
+}
+
+// ---- messages ----
+
+test "messages are the fixed strings" {
+    assert MsgInternal == "internal error, try again later"
+    assert MsgRateLimited == "rate limited, try later"
+    assert MsgUnknownRepo == "rejected: unknown repo"
+    assert MsgRemoteMoved == "Remote moved since approval"
+    assert msg_waiting("p1") == "rejected: waiting for a human (push p1)"
+}

@@ -1,0 +1,81 @@
+namespace warden
+
+/// branch_subject strips the refs/heads/ prefix so allow/deny patterns match
+/// the branch name, not the full ref.
+fn branch_subject(ref_name: str) -> str {
+    if ref_name.starts_with("refs/heads/") { ref_name[11..].clone() } else { ref_name.clone() }
+}
+
+/// needs_lookback reports whether META-UNSIGNED had to read rd's signed
+/// history: a branch update with an old commit. A create, tag move or delete
+/// has no first-parent history of its own (REQ-PG-029).
+fn needs_lookback(rd: RefDelta) -> bool {
+    rd.old_commit != "" && rd.kind != Kind.TagMove
+}
+
+/// signed_result is the lookback answer normalize stored on the delta. A ref
+/// that needed the read but has none fails closed (REQ-PG-004).
+fn signed_result(rd: RefDelta) -> bool fails { EvalError } {
+    if !needs_lookback(rd) { return false }
+    if !rd.lookback_read {
+        fail EvalError { message: "META-UNSIGNED: lookback was not read" }
+    }
+    rd.signed_history
+}
+
+/// meta_rules applies META-UNSIGNED, META-BACKDATED and META-FUTURE over every
+/// ref that carries new commits.
+pub fn meta_rules(cfg: Config, d: Delta) -> Vec<Finding> fails { EvalError } {
+    let out = Vec.new()
+    let unsigned = rule(cfg, "META-UNSIGNED")
+    let backdated = rule(cfg, "META-BACKDATED")
+    let future = rule(cfg, "META-FUTURE")
+    // Committer times of every parent: the pushed commits themselves plus the
+    // parents read from the remote and stored on the delta.
+    let parent_times = Map.new<str, i64>()
+    for c in d.commits {
+        parent_times.insert(c.oid.clone(), c.committer)
+    }
+    for (oid, pt) in d.parent_committer.entries() {
+        if !parent_times.contains(oid) {
+            parent_times.insert(oid.clone(), pt.clone())
+        }
+    }
+    for rd in d.refs {
+        if rd.commits.len() == 0 { continue }
+        let subj = branch_subject(rd.ref_name.clone())
+        let signed = if unsigned.enabled && unsigned.lookback > 0 {
+            signed_result(rd)?
+        } else { false }
+        for c in rd.commits {
+            if signed && !c.signed {
+                if fires(unsigned, subj, true) {
+                    out.push(Finding { rule: "META-UNSIGNED", color: unsigned.color, ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "commit is not signed, but the last ${unsigned.lookback} commits on ${subj} are" })
+                }
+            }
+            for p in c.parents {
+                match parent_times.lookup(p) {
+                    .Some(t) => if c.committer < t {
+                        if fires(backdated, subj, true) {
+                            out.push(Finding { rule: "META-BACKDATED", color: backdated.color, ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "committer date is earlier than its parent's; recommit with the current date" })
+                        }
+                    },
+                    .None => if backdated.enabled {
+                        fail EvalError { message: "META-BACKDATED: parent was not read" }
+                    }
+                }
+            }
+            if c.committer < d.now - backdated.max_age {
+                if fires(backdated, subj, true) {
+                    out.push(Finding { rule: "META-BACKDATED", color: backdated.color, ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "committer date is more than ${backdated.max_age} seconds before the push; recommit with the current date" })
+                }
+            }
+            if c.author > d.now + future.max_skew || c.committer > d.now + future.max_skew {
+                if fires(future, subj, true) {
+                    out.push(Finding { rule: "META-FUTURE", color: future.color, ref_name: rd.ref_name.clone(), commit: c.oid.clone(), message: "author or committer date is more than ${future.max_skew} seconds after the push; fix the clock and recommit" })
+                }
+            }
+        }
+    }
+    out
+}

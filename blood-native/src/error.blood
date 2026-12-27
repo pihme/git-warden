@@ -1,0 +1,7 @@
+namespace warden
+
+/// EvalError is a fail-closed error from the decision core: a rule needed data
+/// the delta did not carry (REQ-PG-004).
+pub struct EvalError {
+    pub message: str = ""
+}

@@ -1,0 +1,69 @@
+namespace warden
+
+test "worse orders red over yellow over green" {
+    assert worse(Color.Red, Color.Yellow)
+    assert worse(Color.Yellow, Color.Green)
+    assert worse(Color.Red, Color.Green)
+    assert !worse(Color.Yellow, Color.Red)
+    assert !worse(Color.Green, Color.Yellow)
+    assert !worse(Color.Green, Color.Red)
+    assert !worse(Color.Red, Color.Red)
+}
+
+test "deny overrides allow in fires and allowed" {
+    let r = Rule {
+        id: "T",
+        color: Color.Yellow,
+        enabled: true,
+        allow: [compile_pattern("foo.*")?],
+        deny: [compile_pattern("foobar")?],
+    }
+    // Subject hits both lists: deny wins.
+    assert fires(r, "foobar", true)
+    assert !allowed(r, "foobar")
+    // Subject hits only allow: exempted, rule does not fire.
+    assert !fires(r, "foo", true)
+    assert allowed(r, "foo")
+}
+
+test "deny fires on its own without a trigger" {
+    let r = Rule {
+        id: "T",
+        enabled: true,
+        deny: [compile_pattern("secret")?],
+    }
+    assert fires(r, "secret", false)
+}
+
+test "a disabled rule never fires or allows" {
+    let r = Rule {
+        id: "T",
+        enabled: false,
+        allow: [compile_pattern("foo")?],
+        deny: [compile_pattern("foo")?],
+    }
+    assert !fires(r, "foo", true)
+    assert !allowed(r, "foo")
+}
+
+test "matches tests the match list" {
+    let r = Rule {
+        id: "T",
+        match_pats: [compile_pattern("refs/heads/.*")?],
+    }
+    assert matches(r, "refs/heads/main")
+    assert !matches(r, "refs/tags/v1")
+}
+
+test "a pattern never matches a mere prefix" {
+    let m = compile_pattern("foo")?
+    assert m.matches("foo")
+    assert !m.matches("foobar")
+
+    let r = Rule {
+        id: "T",
+        match_pats: [compile_pattern("foo")?],
+    }
+    assert matches(r, "foo")
+    assert !matches(r, "foobar")
+}

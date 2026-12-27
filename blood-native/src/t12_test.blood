@@ -1,0 +1,124 @@
+namespace warden
+
+test "want_branches keeps only heads, excludes and sorts" {
+    let refs = Map.new<str, str>()
+    refs.insert("refs/heads/main", "a")
+    refs.insert("refs/heads/release/1", "b")
+    refs.insert("refs/heads/feature/x", "c")
+    refs.insert("refs/tags/v1", "d")
+    refs.insert("refs/pull/1/head", "e")
+    refs.insert("refs/notes/commits", "f")
+    let repo = Repo { name: "r", remote: "/x", exclude_branches: [compile_pattern("release/.*")?] }
+    let (want, excluded) = want_branches(refs, repo)
+    assert want.len() == 2
+    assert want[0] == "feature/x"
+    assert want[1] == "main"
+    assert excluded == 1
+}
+
+test "want_branches counts excluded and leaves tags alone" {
+    let refs = Map.new<str, str>()
+    refs.insert("refs/heads/main", "a")
+    refs.insert("refs/heads/scratch", "b")
+    refs.insert("refs/tags/v1", "c")
+    let repo = Repo { name: "r", remote: "/x", exclude_branches: [compile_pattern("scratch")?] }
+    let (want, excluded) = want_branches(refs, repo)
+    assert want.len() == 1
+    assert want[0] == "main"
+    assert excluded == 1
+}
+
+test "parse_protected extracts branch names from config lines" {
+    let m = parse_protected([
+        "everref.remotes/origin/main.remote backup",
+        "everref.remotes/origin/dev.remote backup",
+    ])
+    assert m.contains("main")
+    assert m.contains("dev")
+    assert !m.contains("backup")
+    assert !m.contains("everref.remotes/origin/main.remote")
+}
+
+test "count_event counts everref events in the required order" {
+    let r = BackupResult {}
+    count_event(mut r, "branch main [new lineage]")
+    count_event(mut r, "branch dev [new]")
+    count_event(mut r, "tag v1 [re-tagged]")
+    count_event(mut r, "branch old [deleted]")
+    count_event(mut r, "branch back [regressed]")
+    assert r.rewritten == 1
+    assert r.new == 1
+    assert r.retagged == 1
+    assert r.deleted == 1
+    assert r.regressed == 1
+}
+
+test "count_event orders new lineage before new and ignores non-events" {
+    let r = BackupResult {}
+    count_event(mut r, "branch main [new lineage]")
+    assert r.rewritten == 1
+    assert r.new == 0
+    count_event(mut r, "branch dev [fast-forward] 111..222")
+    count_event(mut r, "branch gone [deleted; already recorded]")
+    assert r.new == 0
+    assert r.deleted == 0
+}
+
+test "find_everref accepts the real git-everref v1.0.0 and refuses mismatches" {
+    provide { std.sys.Host } {
+        let (bin, version) = find_everref("git-everref", "1.0.0")?
+        assert bin == "git-everref"
+        assert version == "v1.0.0"
+        assert (major_version(version) ?? -1) == 1
+        // a different required major version is refused
+        let refused = try { find_everref("git-everref", "2.0.0")?; false }
+            catch {
+                EvalError { .. } => true
+                _ => ?
+            }
+        assert refused
+        // a release build never satisfies everref.version: dev
+        let refused_dev = try { find_everref("git-everref", "dev")?; false }
+            catch {
+                EvalError { .. } => true
+                _ => ?
+            }
+        assert refused_dev
+    }
+}
+
+test "run_backup backs up a branch end to end" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("backup-run")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        // bare upstream with one branch
+        let remote = "${dir}/remote.git"
+        run(Git {}, ["init", "--quiet", "--bare", remote.clone()])?
+        let work = "${dir}/work"
+        run(Git {}, ["init", "--quiet", "-b", "main", work.clone()])?
+        let w = Git { dir: work.clone() }
+        std.sys.write_text("${work}/f.txt", "hello\n")?
+        run(w, ["add", "f.txt"])?
+        run(w, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "c1"])?
+        run(w, ["remote", "add", "origin", remote.clone()])?
+        run(w, ["push", "-q", "origin", "main"])?
+        // bare backup + bridge clone with the committer identity everref needs
+        let bridge = "${dir}/bridge"
+        run(Git {}, ["clone", "-q", remote.clone(), bridge.clone()])?
+        let backup = "${dir}/backup.git"
+        run(Git {}, ["init", "--quiet", "--bare", backup.clone()])?
+        let b = Git { dir: bridge.clone() }
+        run(b, ["remote", "add", "backup", backup.clone()])?
+        run(b, ["config", "user.name", "git-warden backup-guard"])?
+        run(b, ["config", "user.email", "backup-guard@localhost"])?
+        // protect + run through run_backup
+        let (stdout, _stderr, code, res) = run_backup(Git {}, "git-everref", bridge.clone(), ["main"])?
+        assert code == 0
+        assert stdout.contains("[new]")
+        assert res.new >= 1
+        // the backup repo now carries everref's refs
+        let refs = run(Git { dir: backup.clone() }, ["show-ref"])?
+        assert refs.contains("refs/heads/everref")
+    }
+}

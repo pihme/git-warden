@@ -1,0 +1,223 @@
+namespace warden
+
+/// Event types recorded in push.jsonl.
+pub const EventPush: str = "push"
+pub const EventApprove: str = "approve"
+pub const EventReset: str = "reset"
+pub const EventStreak: str = "streak"
+
+/// Reasons for a verdict beyond the findings.
+pub const ReasonRateLimited: str = "rate_limited"
+pub const ReasonStreak: str = "streak"
+pub const ReasonUnknownRepo: str = "unknown_repo"
+pub const ReasonInternalError: str = "internal_error"
+pub const ReasonRemoteMoved: str = "remote_moved_since_approval"
+
+/// RefSHA is one approved ref update.
+pub struct RefSHA {
+    pub ref_name: str = ""
+    pub sha: str = ""
+}
+
+/// Entry is one line of push.jsonl. Times are unix seconds.
+pub struct Entry {
+    pub time: i64 = 0
+    pub event: str = ""
+    pub id: str = ""
+    pub agent: str = ""
+    pub repo: str = ""
+    pub updates: Vec<Update> = []
+    pub findings: Vec<Finding> = []
+    pub verdict: str = ""
+    pub reason: str = ""
+    pub approved: Vec<RefSHA> = []
+    pub forwarded: bool = false
+    pub ref_name: str = ""
+    pub sha: str = ""
+    pub old_oid: str = ""
+    pub rules: Vec<str> = []
+    pub push: str = ""
+    pub by: str = ""
+}
+
+/// last_end is the index of the last approve or reset of repo, or -1.
+fn last_end(entries: [Entry], repo: str) -> i64 {
+    let i = entries.len()
+    while i > 0 {
+        i = i - 1
+        let e = entries[i]
+        if e.repo == repo && (e.event == EventApprove || e.event == EventReset) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// streak_active reports whether a yellow streak of repo is active: a streak
+/// event after the last approve or reset of repo (REQ-PG-037).
+pub fn streak_active(entries: [Entry], repo: str) -> bool {
+    let start = last_end(entries, repo) + 1
+    let i = start
+    while i < entries.len().to_i64() {
+        let e = entries[i.to_u64()]
+        if e.repo == repo && e.event == EventStreak { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// yellow_count counts yellow rejections of repo since the last approve or
+/// reset and within window before now (REQ-PG-037).
+pub fn yellow_count(entries: [Entry], repo: str, now: i64, window: i64) -> i64 {
+    let n: i64 = 0
+    let start = last_end(entries, repo) + 1
+    let i = start
+    while i < entries.len().to_i64() {
+        let e = entries[i.to_u64()]
+        if e.repo == repo && e.event == EventPush && e.verdict == "yellow" && e.time >= now - window {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+/// push_count counts pushes by agent within window before now (all repos).
+pub fn push_count(entries: [Entry], agent: str, now: i64, window: i64) -> i64 {
+    let n: i64 = 0
+    for e in entries {
+        if e.event == EventPush && e.agent == agent && e.time >= now - window {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// last_push returns the last push entry by agent, or .None.
+pub fn last_push(entries: [Entry], agent: str) -> Option<Entry> {
+    let i = entries.len()
+    while i > 0 {
+        i = i - 1
+        let e = entries[i]
+        if e.event == EventPush && e.agent == agent { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// open_approval reports whether (ref, sha) of repo was approved and that
+/// approval has not been used by a forwarded push (or a remote-moved
+/// rejection) since (REQ-PG-003, REQ-PG-005).
+pub fn open_approval(entries: [Entry], repo: str, ref_name: str, sha: str) -> bool {
+    let open: bool = false
+    for e in entries {
+        if e.repo != repo { continue }
+        if e.event == EventApprove {
+            if e.ref_name == ref_name && e.sha == sha { open = true }
+        } else if e.event == EventPush {
+            if e.reason == ReasonRemoteMoved {
+                for u in e.updates {
+                    if u.ref_name == ref_name && u.new_oid == sha { open = false }
+                }
+            }
+            if !e.forwarded { continue }
+            for a in e.approved {
+                if a.ref_name == ref_name && a.sha == sha { open = false }
+            }
+        }
+    }
+    open
+}
+
+/// approval_lease returns the remote tip (old OID) recorded with an open
+/// approval of (ref, sha), or ("", false) if none is open (REQ-PG-003).
+pub fn approval_lease(entries: [Entry], repo: str, ref_name: str, sha: str) -> (str, bool) {
+    if !open_approval(entries, repo, ref_name, sha) { return ("", false) }
+    let i = entries.len()
+    while i > 0 {
+        i = i - 1
+        let e = entries[i]
+        if e.repo == repo && e.event == EventApprove && e.ref_name == ref_name && e.sha == sha {
+            return (e.old_oid.clone(), true)
+        }
+    }
+    ("", true)
+}
+
+/// find_rejected returns the newest rejected (not forwarded) push of repo that
+/// contains an update of ref to a SHA starting with prefix, or (.None, "").
+/// A prefix matching more than one distinct SHA returns nothing; the same SHA
+/// rejected twice is not ambiguous (REQ-PG-005).
+pub fn find_rejected(entries: [Entry], repo: str, ref_name: str, prefix: str) -> (Option<Entry>, str) {
+    if prefix.len() < 4 { return (.None, "") }
+    let match_entry: Option<Entry> = .None
+    let full: str = "".clone()
+    let shas = Set.new()
+    let i = entries.len()
+    while i > 0 {
+        i = i - 1
+        let e = entries[i]
+        if e.repo != repo || e.event != EventPush || e.forwarded { continue }
+        for u in e.updates {
+            if u.ref_name != ref_name || u.new_oid.len() < prefix.len() || !u.new_oid.starts_with(prefix) { continue }
+            shas.insert(u.new_oid.clone())
+            if match_entry.is_none() {
+                match_entry = .Some(e.clone())
+                full = u.new_oid.clone()
+            }
+        }
+    }
+    if shas.len() != 1 { return (.None, "") }
+    (match_entry, full)
+}
+
+/// ambiguous_rejected_prefix reports whether prefix matches more than one
+/// distinct rejected SHA of ref in repo (REQ-PG-005).
+pub fn ambiguous_rejected_prefix(entries: [Entry], repo: str, ref_name: str, prefix: str) -> bool {
+    if prefix.len() < 4 { return false }
+    let shas = Set.new()
+    for e in entries {
+        if e.repo != repo || e.event != EventPush || e.forwarded { continue }
+        for u in e.updates {
+            if u.ref_name == ref_name && u.new_oid.len() >= prefix.len() && u.new_oid.starts_with(prefix) {
+                shas.insert(u.new_oid.clone())
+            }
+        }
+    }
+    shas.len() > 1
+}
+
+/// rate reports whether this push is over RATE-LIMIT (REQ-PG-036). The finding
+/// is red; warn is true only for the first limited push of a series.
+pub fn rate(cfg: Config, entries: [Entry], agent: str, now: i64) -> (bool, Finding, bool) {
+    let r = rule(cfg, "RATE-LIMIT")
+    if !r.enabled { return (false, Finding {}, false) }
+    let n = push_count(entries, agent, now, r.window)
+    if n < r.max_pushes { return (false, Finding {}, false) }
+    let finding = Finding { rule: "RATE-LIMIT", color: r.color, message: "${n + 1} pushes within ${r.window} (limit ${r.max_pushes})" }
+    let warn = match last_push(entries, agent) {
+        .Some(l) => l.reason != ReasonRateLimited
+        .None => true
+    }
+    (true, finding, warn)
+}
+
+/// streak may worsen the color and add a RATE-YELLOW-STREAK finding
+/// (REQ-PG-037). When the yellow count crosses max_yellow it returns the
+/// streak Entry to append; a green push does not reset an active streak.
+pub fn streak(cfg: Config, entries: [Entry], repo: str, now: i64, id: str, move findings: Vec<Finding>, verdict: Color) -> (Vec<Finding>, Color, Option<Entry>, bool) {
+    let r = rule(cfg, "RATE-YELLOW-STREAK")
+    if !r.enabled { return (findings, verdict, .None, false) }
+    let v = verdict
+    if streak_active(entries, repo) {
+        findings.push(Finding { rule: r.id.clone(), color: r.color, message: "yellow streak active; waiting for a human to approve a SHA or reset the streak" })
+        let v2 = if worse(r.color, v) { r.color } else { v }
+        return (findings, v2, .None, true)
+    }
+    if v != Color.Yellow { return (findings, v, .None, false) }
+    let n = yellow_count(entries, repo, now, r.window) + 1
+    if n <= r.max_yellow { return (findings, v, .None, false) }
+    findings.push(Finding { rule: r.id.clone(), color: r.color, message: "${n} yellow rejections within ${r.window} (limit ${r.max_yellow})" })
+    let v2 = if worse(r.color, v) { r.color } else { v }
+    let line = Entry { time: now, event: EventStreak.clone(), id: id.clone(), repo: repo.clone() }
+    (findings, v2, .Some(line), true)
+}

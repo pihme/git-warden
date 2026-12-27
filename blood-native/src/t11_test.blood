@@ -1,0 +1,166 @@
+namespace warden
+
+test "valid_version accepts release forms and rejects dev and long versions" {
+    assert valid_version("v1.0.0")
+    assert valid_version("1.4.2")
+    assert valid_version("3")
+    assert valid_version("v2.45")
+    assert !valid_version("dev")
+    assert !valid_version("1.0.0.0")
+    assert !valid_version("")
+    assert !valid_version("v")
+    assert !valid_version("1.")
+}
+
+test "major_version reads the leading major component" {
+    let m1 = major_version("v1.2.3") ?? -1
+    let m2 = major_version("2.45.0") ?? -1
+    let m3 = major_version("3") ?? -1
+    let m4 = major_version("10.0.0") ?? -1
+    assert m1 == 1
+    assert m2 == 2
+    assert m3 == 3
+    assert m4 == 10
+    assert major_version("dev").is_none()
+    assert major_version("abc").is_none()
+    assert major_version("").is_none()
+}
+
+test "excluded is anchored against the branch without refs/heads/" {
+    let r = Repo { name: "r", remote: "/x", exclude_branches: [compile_pattern("release/.*")?] }
+    assert excluded(r, "release/2.0")
+    assert !excluded(r, "release")
+    assert !excluded(r, "main")
+    assert !excluded(r, "feature/release/2.0")
+}
+
+test "excluded is a whole-input match, not a prefix" {
+    let r = Repo { name: "r", remote: "/x", exclude_branches: [compile_pattern("release")?] }
+    assert excluded(r, "release")
+    assert !excluded(r, "release/2.0")
+    assert !excluded(r, "pre-release")
+}
+
+test "parse_backup_defaults applies the built-in defaults" {
+    let d = parse_backup_defaults("{}")?
+    assert d.everref == "git-everref"
+    assert d.everref_version == "1.0.0"
+    assert d.notify_command.len() == 0
+    assert d.state_dir == "state"
+    assert d.timeout == 1800
+}
+
+test "parse_backup_defaults reads everref, notify, state_dir and timeout" {
+    let d = parse_backup_defaults("everref:\n  path: /opt/everref\n  version: 1.2.3\nnotify:\n  command: [\"notify-me\", \"--x\"]\nstate_dir: /var/lib/backup\ntimeout: 5m\n")?
+    assert d.everref == "/opt/everref"
+    assert d.everref_version == "1.2.3"
+    assert d.notify_command.len() == 2
+    assert d.notify_command[0] == "notify-me"
+    assert d.notify_command[1] == "--x"
+    assert d.state_dir == "/var/lib/backup"
+    assert d.timeout == 300
+}
+
+test "parse_backup_defaults accepts everref.version dev" {
+    let d = parse_backup_defaults("everref:\n  version: dev\n")?
+    assert d.everref_version == "dev"
+}
+
+test "parse_backup_defaults refuses empty everref path, version and state_dir" {
+    let refused_path = try { parse_backup_defaults("everref:\n  path: \"\"\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused_path
+    let refused_version = try { parse_backup_defaults("everref:\n  version: \"\"\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused_version
+    let refused_state = try { parse_backup_defaults("state_dir: \"\"\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused_state
+}
+
+test "parse_backup_defaults refuses a bad everref.version" {
+    let refused = try { parse_backup_defaults("everref:\n  version: 1.0.0.0\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "parse_backup_defaults refuses an empty notify program" {
+    let refused = try { parse_backup_defaults("notify:\n  command: [\"\"]\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "parse_backup_defaults enforces the 1m..24h timeout range" {
+    let too_small = try { parse_backup_defaults("timeout: 30s\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert too_small
+    let too_big = try { parse_backup_defaults("timeout: 25h\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert too_big
+    let not_dur = try { parse_backup_defaults("timeout: abc\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert not_dur
+    let ok = parse_backup_defaults("timeout: 24h\n")?
+    assert ok.timeout == 86400
+}
+
+test "parse_backup_defaults refuses unknown keys" {
+    let root_key = try { parse_backup_defaults("remote: x\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert root_key
+    let everref_key = try { parse_backup_defaults("everref:\n  bogus: 1\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert everref_key
+}
+
+test "parse_backup_repo validates the remote and compiles excludes" {
+    let r = parse_backup_repo("r", "remote: /abs/path\nexclude_branches:\n  - 'release/.*'\n")?
+    assert r.name == "r"
+    assert r.remote == "/abs/path"
+    assert excluded(r, "release/1")
+    assert !excluded(r, "main")
+}
+
+test "parse_backup_repo requires a remote" {
+    let refused = try { parse_backup_repo("r", "credential: x\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "parse_backup_repo refuses an invalid exclude pattern" {
+    let refused = try { parse_backup_repo("r", "remote: /abs/path\nexclude_branches:\n  - '('\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "parse_backup_repo applies the credential rules" {
+    // SSH needs a credential
+    let ssh_nocred = try { parse_backup_repo("r", "remote: ssh://host/x\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert ssh_nocred
+    // a local remote takes no credential
+    let local_cred = try { parse_backup_repo("r", "remote: /abs/path\ncredential: /key\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert local_cred
+    // credential_username only for HTTPS
+    let ssh_user = try { parse_backup_repo("r", "remote: ssh://host/x\ncredential: /key\ncredential_username: bot\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert ssh_user
+    // known_hosts only for SSH
+    let local_kh = try { parse_backup_repo("r", "remote: /abs/path\nknown_hosts: /kh\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert local_kh
+    // an unsupported scheme is refused
+    let scheme = try { parse_backup_repo("r", "remote: git://x/y\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert scheme
+    // HTTPS with a credential and user name is accepted
+    let https = parse_backup_repo("r", "remote: https://host/x\ncredential: /tok\ncredential_username: my-bot\n")?
+    assert https.credential_username == "my-bot"
+}
+
+test "parse_backup_repo refuses unknown keys" {
+    let refused = try { parse_backup_repo("r", "remote: /abs/path\nstate_dir: /x\n")?; false }
+        catch { ConfigError { .. } => true }
+    assert refused
+}

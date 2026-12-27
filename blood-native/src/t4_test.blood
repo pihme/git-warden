@@ -1,0 +1,182 @@
+namespace warden
+
+fn mk_rule(id: str, color: Color) -> Rule {
+    Rule { id: id.clone(), enabled: true, color: color }
+}
+
+fn cfg_with(rules: [Rule]) -> Config {
+    let m = Map.new<str, Rule>()
+    for r in rules {
+        m.insert(r.id.clone(), r.clone())
+    }
+    Config { rules: m }
+}
+
+test "REF-DELETE fires on a deleted branch" {
+    let cfg = cfg_with([mk_rule("REF-DELETE", Color.Red)])
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.Delete }] }
+    let fs = ref_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "REF-DELETE"
+    assert fs[0].color == Color.Red
+    assert fs[0].ref_name == "refs/heads/main"
+}
+
+test "REF-NON-FF fires on a rewritten branch" {
+    let cfg = cfg_with([mk_rule("REF-NON-FF", Color.Red)])
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.NonFF }] }
+    let fs = ref_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "REF-NON-FF"
+    assert fs[0].color == Color.Red
+}
+
+test "REF-TAG-MOVE fires on a moved tag" {
+    let cfg = cfg_with([mk_rule("REF-TAG-MOVE", Color.Red)])
+    let d = Delta { refs: [RefDelta { ref_name: "refs/tags/v1", kind: Kind.TagMove }] }
+    let fs = ref_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "REF-TAG-MOVE"
+    assert fs[0].color == Color.Red
+}
+
+test "REF-TAG-NEW fires yellow on a created tag" {
+    let cfg = cfg_with([mk_rule("REF-TAG-NEW", Color.Yellow)])
+    let d = Delta { refs: [RefDelta { ref_name: "refs/tags/v1", kind: Kind.Create }] }
+    let fs = ref_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "REF-TAG-NEW"
+    assert fs[0].color == Color.Yellow
+}
+
+test "REF-TAG-NEW stays quiet for a created branch" {
+    let cfg = cfg_with([mk_rule("REF-TAG-NEW", Color.Yellow)])
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.Create }] }
+    let fs = ref_rules(cfg, d)
+    assert fs.len() == 0
+}
+
+test "REF-NAMESPACE fires for a ref outside heads and tags" {
+    let cfg = cfg_with([mk_rule("REF-NAMESPACE", Color.Red)])
+    let d = Delta { refs: [RefDelta { ref_name: "refs/weird/thing", kind: Kind.Create }] }
+    let fs = ref_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "REF-NAMESPACE"
+    assert fs[0].color == Color.Red
+}
+
+test "REF-COUNT fires when a push carries more than max_refs refs" {
+    let rc = Rule { id: "REF-COUNT", enabled: true, color: Color.Red, max_refs: 2 }
+    let cfg = cfg_with([rc])
+    let d = Delta {
+        refs: [
+            RefDelta { ref_name: "refs/heads/a", kind: Kind.Create },
+            RefDelta { ref_name: "refs/heads/b", kind: Kind.Create },
+            RefDelta { ref_name: "refs/heads/c", kind: Kind.Create },
+        ],
+    }
+    let fs = ref_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "REF-COUNT"
+    assert fs[0].color == Color.Red
+}
+
+test "PATH-RED fires over a matching path and not over a non-matching one" {
+    let pred = Rule {
+        id: "PATH-RED",
+        enabled: true,
+        color: Color.Red,
+        match_pats: [compile_pattern("\\.github/workflows/.*")?],
+    }
+    let cfg = cfg_with([pred])
+    let d = Delta {
+        refs: [RefDelta {
+            ref_name: "refs/heads/main",
+            kind: Kind.Create,
+            files: [
+                FileChange { status: "A", path: ".github/workflows/ci.yml" },
+                FileChange { status: "A", path: "README.md" },
+            ],
+        }],
+    }
+    let fs = path_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "PATH-RED"
+    assert fs[0].color == Color.Red
+    assert fs[0].path == ".github/workflows/ci.yml"
+}
+
+test "a rename is checked under both old and new path" {
+    let pred = Rule {
+        id: "PATH-RED",
+        enabled: true,
+        color: Color.Red,
+        match_pats: [compile_pattern("AGENTS\\.md")?],
+    }
+    let cfg = cfg_with([pred])
+    let d = Delta {
+        refs: [RefDelta {
+            ref_name: "refs/heads/main",
+            kind: Kind.FF,
+            files: [
+                // renamed out of PATH-RED: the old name still matches
+                FileChange { status: "R", path: "notes.txt", old_path: "AGENTS.md" },
+                // renamed into PATH-RED: the new name matches
+                FileChange { status: "R", path: "AGENTS.md", old_path: "notes.txt" },
+            ],
+        }],
+    }
+    let fs = path_rules(cfg, d)
+    assert fs.len() == 2
+    assert fs[0].rule == "PATH-RED"
+    assert fs[0].path == "AGENTS.md"
+    assert fs[1].rule == "PATH-RED"
+    assert fs[1].path == "AGENTS.md"
+}
+
+test "MODE-EXEC fires when a file becomes executable" {
+    let cfg = cfg_with([mk_rule("MODE-EXEC", Color.Yellow)])
+    let d = Delta {
+        refs: [RefDelta {
+            ref_name: "refs/heads/main",
+            kind: Kind.FF,
+            files: [FileChange { status: "M", path: "run.sh", old_mode: "100644", new_mode: "100755" }],
+        }],
+    }
+    let fs = mode_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "MODE-EXEC"
+    assert fs[0].color == Color.Yellow
+    assert fs[0].path == "run.sh"
+}
+
+test "MODE-EXEC stays quiet when a file is already executable" {
+    let cfg = cfg_with([mk_rule("MODE-EXEC", Color.Yellow)])
+    let d = Delta {
+        refs: [RefDelta {
+            ref_name: "refs/heads/main",
+            kind: Kind.FF,
+            files: [FileChange { status: "M", path: "run.sh", old_mode: "100755", new_mode: "100755" }],
+        }],
+    }
+    let fs = mode_rules(cfg, d)
+    assert fs.len() == 0
+}
+
+test "MODE-SYMLINK fires on a symlink and MODE-SUBMODULE on a gitlink" {
+    let cfg = cfg_with([mk_rule("MODE-SYMLINK", Color.Yellow), mk_rule("MODE-SUBMODULE", Color.Yellow)])
+    let d = Delta {
+        refs: [RefDelta {
+            ref_name: "refs/heads/main",
+            kind: Kind.FF,
+            files: [
+                FileChange { status: "A", path: "link", new_mode: "120000" },
+                FileChange { status: "A", path: "sub", new_mode: "160000" },
+            ],
+        }],
+    }
+    let fs = mode_rules(cfg, d)
+    assert fs.len() == 2
+    assert fs[0].rule == "MODE-SYMLINK"
+    assert fs[1].rule == "MODE-SUBMODULE"
+}

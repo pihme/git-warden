@@ -1,0 +1,401 @@
+namespace warden
+
+/// t6_cfg builds a Config that carries a single rule (other rules resolve to
+/// their disabled default), so one rule can be exercised in isolation.
+fn t6_cfg(id: str, r: Rule) -> Config {
+    let m = Map.new<str, Rule>()
+    m.insert(id.clone(), r.clone())
+    Config { rules: m }
+}
+
+/// t6_delta builds a Delta with one ref and a push time.
+fn t6_delta(rd: RefDelta, now: i64) -> Delta {
+    Delta { refs: [rd.clone()], now: now }
+}
+
+// ---- META-UNSIGNED ----
+
+test "META-UNSIGNED fires when history is signed and a commit is not" {
+    let r = Rule { id: "META-UNSIGNED", enabled: true, color: Color.Yellow, lookback: 20 }
+    let cfg = t6_cfg("META-UNSIGNED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "bbbb", signed: false }],
+        lookback_read: true,
+        signed_history: true,
+    }
+    let fs = meta_rules(cfg, t6_delta(rd, 1700000000))?
+    assert fs.len() == 1
+    assert fs[0].rule == "META-UNSIGNED"
+    assert fs[0].color == Color.Yellow
+    assert fs[0].ref_name == "refs/heads/main"
+    assert fs[0].commit == "bbbb"
+}
+
+test "META-UNSIGNED stays quiet when the branch history is not all signed" {
+    let r = Rule { id: "META-UNSIGNED", enabled: true, color: Color.Yellow, lookback: 20 }
+    let cfg = t6_cfg("META-UNSIGNED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "bbbb", signed: false }],
+        lookback_read: true,
+        signed_history: false,
+    }
+    assert meta_rules(cfg, t6_delta(rd, 1700000000))?.len() == 0
+}
+
+test "META-UNSIGNED stays quiet for a signed commit" {
+    let r = Rule { id: "META-UNSIGNED", enabled: true, color: Color.Yellow, lookback: 20 }
+    let cfg = t6_cfg("META-UNSIGNED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "bbbb", signed: true }],
+        lookback_read: true,
+        signed_history: true,
+    }
+    assert meta_rules(cfg, t6_delta(rd, 1700000000))?.len() == 0
+}
+
+test "META-UNSIGNED stays quiet for a create that has no lookback" {
+    let r = Rule { id: "META-UNSIGNED", enabled: true, color: Color.Yellow, lookback: 20 }
+    let cfg = t6_cfg("META-UNSIGNED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/new",
+        kind: Kind.Create,
+        commits: [Commit { oid: "bbbb", signed: false }],
+        // no old commit, so no lookback is needed and none was read
+        lookback_read: false,
+    }
+    assert meta_rules(cfg, t6_delta(rd, 1700000000))?.len() == 0
+}
+
+test "META-UNSIGNED stays quiet when disabled, even without a lookback" {
+    let r = Rule { id: "META-UNSIGNED", enabled: false, color: Color.Yellow, lookback: 20 }
+    let cfg = t6_cfg("META-UNSIGNED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "bbbb", signed: false }],
+        lookback_read: false,
+    }
+    assert meta_rules(cfg, t6_delta(rd, 1700000000))?.len() == 0
+}
+
+test "META-UNSIGNED fails closed when the lookback was not read" {
+    let r = Rule { id: "META-UNSIGNED", enabled: true, color: Color.Yellow, lookback: 20 }
+    let cfg = t6_cfg("META-UNSIGNED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "bbbb", signed: false }],
+        lookback_read: false,
+    }
+    let refused = try {
+        meta_rules(cfg, t6_delta(rd, 1700000000))?
+        false
+    } catch { EvalError { .. } => true }
+    assert refused
+}
+
+// ---- META-BACKDATED ----
+
+test "META-BACKDATED fires when the committer date precedes its parent" {
+    let r = Rule { id: "META-BACKDATED", enabled: true, color: Color.Yellow, max_age: 86400 }
+    let cfg = t6_cfg("META-BACKDATED", r)
+    let pt = Map.new<str, i64>()
+    pt.insert("parent", 999500)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "child", parents: ["parent"], committer: 999000 }],
+    }
+    let d = Delta { refs: [rd], now: 1000000, parent_committer: pt }
+    let fs = meta_rules(cfg, d)?
+    assert fs.len() == 1
+    assert fs[0].rule == "META-BACKDATED"
+    assert fs[0].commit == "child"
+}
+
+test "META-BACKDATED fires when the committer date is more than max_age old" {
+    let r = Rule { id: "META-BACKDATED", enabled: true, color: Color.Yellow, max_age: 86400 }
+    let cfg = t6_cfg("META-BACKDATED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "child", committer: 500000 }],
+    }
+    let fs = meta_rules(cfg, t6_delta(rd, 1000000))?
+    assert fs.len() == 1
+    assert fs[0].rule == "META-BACKDATED"
+}
+
+test "META-BACKDATED fails closed when a parent's committer time is missing" {
+    let r = Rule { id: "META-BACKDATED", enabled: true, color: Color.Yellow, max_age: 86400 }
+    let cfg = t6_cfg("META-BACKDATED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "child", parents: ["parent"], committer: 999000 }],
+    }
+    let refused = try {
+        meta_rules(cfg, t6_delta(rd, 1000000))?
+        false
+    } catch { EvalError { .. } => true }
+    assert refused
+}
+
+test "META-BACKDATED stays quiet when disabled, even with a missing parent" {
+    let r = Rule { id: "META-BACKDATED", enabled: false, color: Color.Yellow, max_age: 86400 }
+    let cfg = t6_cfg("META-BACKDATED", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "child", parents: ["parent"], committer: 999000 }],
+    }
+    assert meta_rules(cfg, t6_delta(rd, 1000000))?.len() == 0
+}
+
+// ---- META-FUTURE ----
+
+test "META-FUTURE fires when the committer date is more than max_skew ahead" {
+    let r = Rule { id: "META-FUTURE", enabled: true, color: Color.Yellow, max_skew: 600 }
+    let cfg = t6_cfg("META-FUTURE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "child", author: 1000000, committer: 1000700 }],
+    }
+    let fs = meta_rules(cfg, t6_delta(rd, 1000000))?
+    assert fs.len() == 1
+    assert fs[0].rule == "META-FUTURE"
+}
+
+test "META-FUTURE fires when the author date is more than max_skew ahead" {
+    let r = Rule { id: "META-FUTURE", enabled: true, color: Color.Yellow, max_skew: 600 }
+    let cfg = t6_cfg("META-FUTURE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "child", author: 1000700, committer: 1000000 }],
+    }
+    let fs = meta_rules(cfg, t6_delta(rd, 1000000))?
+    assert fs.len() == 1
+    assert fs[0].rule == "META-FUTURE"
+}
+
+test "META-FUTURE stays quiet within max_skew" {
+    let r = Rule { id: "META-FUTURE", enabled: true, color: Color.Yellow, max_skew: 600 }
+    let cfg = t6_cfg("META-FUTURE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "child", author: 1000000, committer: 1000600 }],
+    }
+    assert meta_rules(cfg, t6_delta(rd, 1000000))?.len() == 0
+}
+
+// ---- SIZE-LIMIT ----
+
+test "SIZE-LIMIT fires red when too many files change" {
+    let r = Rule { id: "SIZE-LIMIT", enabled: true, color: Color.Red, max_files: 2, max_lines: 1000, max_bytes: 1000, max_file_bytes: 1000 }
+    let cfg = t6_cfg("SIZE-LIMIT", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.Create,
+        files: [
+            FileChange { status: "A", path: "a.txt", new_size: 1 },
+            FileChange { status: "A", path: "b.txt", new_size: 1 },
+            FileChange { status: "A", path: "c.txt", new_size: 1 },
+        ],
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-LIMIT"
+    assert fs[0].color == Color.Red
+}
+
+test "SIZE-LIMIT fires red when too many lines change" {
+    let r = Rule { id: "SIZE-LIMIT", enabled: true, color: Color.Red, max_files: 100, max_lines: 10, max_bytes: 1000, max_file_bytes: 1000 }
+    let cfg = t6_cfg("SIZE-LIMIT", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.Create,
+        files: [FileChange { status: "A", path: "a.txt", added: 6, deleted: 5, new_size: 1 }],
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-LIMIT"
+}
+
+test "SIZE-LIMIT fires red when new objects exceed max_bytes" {
+    let r = Rule { id: "SIZE-LIMIT", enabled: true, color: Color.Red, max_files: 100, max_lines: 1000, max_bytes: 100, max_file_bytes: 1000 }
+    let cfg = t6_cfg("SIZE-LIMIT", r)
+    let rd = RefDelta { ref_name: "refs/heads/main", kind: Kind.Create, new_bytes: 200 }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-LIMIT"
+}
+
+test "SIZE-LIMIT fires red per file over max_file_bytes" {
+    let r = Rule { id: "SIZE-LIMIT", enabled: true, color: Color.Red, max_files: 100, max_lines: 1000, max_bytes: 1000, max_file_bytes: 50 }
+    let cfg = t6_cfg("SIZE-LIMIT", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.Create,
+        files: [FileChange { status: "A", path: "big.bin", new_size: 200 }],
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-LIMIT"
+    assert fs[0].path == "big.bin"
+}
+
+// ---- SIZE-LARGE ----
+
+test "SIZE-LARGE fires yellow when too many commits arrive" {
+    let r = Rule { id: "SIZE-LARGE", enabled: true, color: Color.Yellow, max_files: 100, max_lines: 1000, max_commits: 1, max_file_bytes: 1000 }
+    let cfg = t6_cfg("SIZE-LARGE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        commits: [Commit { oid: "b" }, Commit { oid: "c" }],
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-LARGE"
+    assert fs[0].color == Color.Yellow
+}
+
+test "SIZE-LARGE fires yellow per file over its max_file_bytes" {
+    let r = Rule { id: "SIZE-LARGE", enabled: true, color: Color.Yellow, max_files: 100, max_lines: 1000, max_commits: 100, max_file_bytes: 100 }
+    let cfg = t6_cfg("SIZE-LARGE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.Create,
+        files: [FileChange { status: "A", path: "big.txt", new_size: 500 }],
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-LARGE"
+    assert fs[0].path == "big.txt"
+}
+
+// ---- SIZE-MASS-DELETE ----
+
+test "SIZE-MASS-DELETE fires when more than max_deleted_files are deleted" {
+    let r = Rule { id: "SIZE-MASS-DELETE", enabled: true, color: Color.Yellow, max_deleted_files: 1, max_deleted_share: 50, min_lines: 100 }
+    let cfg = t6_cfg("SIZE-MASS-DELETE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        files: [FileChange { status: "D", path: "a.txt" }, FileChange { status: "D", path: "b.txt" }],
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-MASS-DELETE"
+}
+
+test "SIZE-MASS-DELETE fires when a modified file loses more than the share" {
+    let r = Rule { id: "SIZE-MASS-DELETE", enabled: true, color: Color.Yellow, max_deleted_files: 20, max_deleted_share: 50, min_lines: 100 }
+    let cfg = t6_cfg("SIZE-MASS-DELETE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        files: [FileChange { status: "M", path: "a.txt", deleted: 150, old_lines: 200, old_lines_ok: true }],
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 1
+    assert fs[0].rule == "SIZE-MASS-DELETE"
+    assert fs[0].path == "a.txt"
+}
+
+test "SIZE-MASS-DELETE stays quiet when the removed share is within the limit" {
+    let r = Rule { id: "SIZE-MASS-DELETE", enabled: true, color: Color.Yellow, max_deleted_files: 20, max_deleted_share: 50, min_lines: 100 }
+    let cfg = t6_cfg("SIZE-MASS-DELETE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        files: [FileChange { status: "M", path: "a.txt", deleted: 80, old_lines: 200, old_lines_ok: true }],
+    }
+    assert size_rules(cfg, t6_delta(rd, 0))?.len() == 0
+}
+
+test "SIZE-MASS-DELETE stays quiet when the share would not apply, even unread" {
+    let r = Rule { id: "SIZE-MASS-DELETE", enabled: true, color: Color.Yellow, max_deleted_files: 20, max_deleted_share: 50, min_lines: 100 }
+    let cfg = t6_cfg("SIZE-MASS-DELETE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        files: [FileChange { status: "M", path: "a.txt", deleted: 10, old_lines_ok: false }],
+    }
+    assert size_rules(cfg, t6_delta(rd, 0))?.len() == 0
+}
+
+test "SIZE-MASS-DELETE fails closed when the old line count is missing" {
+    let r = Rule { id: "SIZE-MASS-DELETE", enabled: true, color: Color.Yellow, max_deleted_files: 20, max_deleted_share: 50, min_lines: 100 }
+    let cfg = t6_cfg("SIZE-MASS-DELETE", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.FF,
+        old_commit: "aaaa",
+        files: [FileChange { status: "M", path: "a.txt", deleted: 150, old_lines_ok: false }],
+    }
+    let refused = try {
+        size_rules(cfg, t6_delta(rd, 0))?
+        false
+    } catch { EvalError { .. } => true }
+    assert refused
+}
+
+// ---- shared ----
+
+test "size rules skip deleted and no-op refs" {
+    let r = Rule { id: "SIZE-LIMIT", enabled: true, color: Color.Red, max_files: 1, max_lines: 1000, max_bytes: 1000, max_file_bytes: 1000 }
+    let cfg = t6_cfg("SIZE-LIMIT", r)
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.Delete,
+        files: [FileChange { status: "D", path: "a.txt" }, FileChange { status: "D", path: "b.txt" }],
+    }
+    assert size_rules(cfg, t6_delta(rd, 0))?.len() == 0
+}
+
+test "size rules carry the built-in red and yellow colors" {
+    let cfg = load_merged("agent:\n  name: t\n", "", "")?
+    let rd = RefDelta {
+        ref_name: "refs/heads/main",
+        kind: Kind.Create,
+        files: [FileChange { status: "A", path: "big.bin", new_size: 20000000 }],
+        new_bytes: 60000000,
+    }
+    let fs = size_rules(cfg, t6_delta(rd, 0))?
+    assert fs.len() == 3
+    let red_limit: bool = false
+    let yellow_large: bool = false
+    for f in fs {
+        if f.rule == "SIZE-LIMIT" && f.color == Color.Red { red_limit = true }
+        if f.rule == "SIZE-LARGE" && f.color == Color.Yellow { yellow_large = true }
+    }
+    assert red_limit
+    assert yellow_large
+}

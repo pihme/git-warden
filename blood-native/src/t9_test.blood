@@ -1,0 +1,237 @@
+namespace warden
+
+fn cfg_with_rule(id: str, r: Rule) -> Config {
+    let m = Map.new<str, Rule>()
+    m.insert(id.clone(), r.clone())
+    Config { rules: m }
+}
+
+test "streak_active detects a streak after the last reset and stays scoped" {
+    let entries = [
+        Entry { repo: "r", event: EventPush, verdict: "yellow" },
+        Entry { repo: "r", event: EventStreak },
+    ]
+    assert streak_active(entries, "r")
+    assert !streak_active(entries, "s")
+    assert !streak_active([Entry { repo: "r", event: EventPush, verdict: "yellow" }], "r")
+}
+
+test "streak_active ends only on approve or reset of the same repo" {
+    let streaked = [
+        Entry { repo: "r", event: EventStreak },
+        Entry { repo: "r", event: EventPush, verdict: "green" },
+    ]
+    assert streak_active(streaked, "r")
+    let approved = [
+        Entry { repo: "r", event: EventStreak },
+        Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa" },
+    ]
+    assert !streak_active(approved, "r")
+    let reset = [
+        Entry { repo: "r", event: EventStreak },
+        Entry { repo: "r", event: EventReset },
+    ]
+    assert !streak_active(reset, "r")
+}
+
+test "yellow_count counts yellow pushes since reset within the window" {
+    let entries = [
+        Entry { repo: "r", event: EventReset },
+        Entry { repo: "r", event: EventPush, verdict: "yellow", time: 100 },
+        Entry { repo: "r", event: EventPush, verdict: "yellow", time: 200 },
+        Entry { repo: "r", event: EventPush, verdict: "red", time: 250 },
+        Entry { repo: "r", event: EventStreak, time: 300 },
+    ]
+    // red push and streak entry do not count; both yellows are within 250s of 300.
+    assert yellow_count(entries, "r", 300, 250) == 2
+    // only the time=200 yellow is within 50s of 250.
+    assert yellow_count(entries, "r", 250, 50) == 1
+}
+
+test "push_count counts by agent within the window across repos" {
+    let entries = [
+        Entry { event: EventPush, agent: "a", time: 100 },
+        Entry { event: EventPush, agent: "a", time: 200 },
+        Entry { event: EventPush, agent: "b", time: 250 },
+    ]
+    assert push_count(entries, "a", 300, 150) == 1
+    assert push_count(entries, "b", 300, 150) == 1
+    assert push_count(entries, "a", 300, 400) == 2
+}
+
+test "last_push returns the newest push of an agent or none" {
+    let entries = [
+        Entry { event: EventPush, agent: "a", time: 100 },
+        Entry { event: EventPush, agent: "b", time: 200 },
+        Entry { event: EventPush, agent: "a", time: 300 },
+    ]
+    match last_push(entries, "a") {
+        .Some(e) => assert e.time == 300
+        .None => assert false
+    }
+    assert last_push(entries, "c").is_none()
+}
+
+test "open_approval closes on a forwarded push and on remote-moved" {
+    let approved = [Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa" }]
+    assert open_approval(approved, "r", "refs/heads/main", "aaa")
+    assert !open_approval(approved, "r", "refs/heads/main", "bbb")
+    assert !open_approval(approved, "s", "refs/heads/main", "aaa")
+    let forwarded = [
+        Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa" },
+        Entry { repo: "r", event: EventPush, forwarded: true, approved: [RefSHA { ref_name: "refs/heads/main", sha: "aaa" }] },
+    ]
+    assert !open_approval(forwarded, "r", "refs/heads/main", "aaa")
+    let moved = [
+        Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa" },
+        Entry { repo: "r", event: EventPush, reason: ReasonRemoteMoved, updates: [Update { ref_name: "refs/heads/main", new_oid: "aaa" }] },
+    ]
+    assert !open_approval(moved, "r", "refs/heads/main", "aaa")
+}
+
+test "approval_lease returns the recorded old oid or none" {
+    let entries = [Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa", old_oid: "bbb" }]
+    let (old, ok) = approval_lease(entries, "r", "refs/heads/main", "aaa")
+    assert ok
+    assert old == "bbb"
+    let (_old, ok2) = approval_lease(entries, "r", "refs/heads/main", "ccc")
+    assert !ok2
+}
+
+test "find_rejected returns the newest matching SHA" {
+    let u = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0000" }
+    let entries = [Entry { repo: "r", event: EventPush, updates: [u], forwarded: false }]
+    let (me, full) = find_rejected(entries, "r", "refs/heads/main", "dead")
+    assert full == "deadbeef0000"
+    assert me.is_some()
+    assert !ambiguous_rejected_prefix(entries, "r", "refs/heads/main", "dead")
+}
+
+test "find_rejected refuses a prefix shorter than four hex digits" {
+    let u = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0000" }
+    let entries = [Entry { repo: "r", event: EventPush, updates: [u], forwarded: false }]
+    let (me, full) = find_rejected(entries, "r", "refs/heads/main", "dea")
+    assert full == ""
+    assert me.is_none()
+}
+
+test "find_rejected is ambiguous when two SHAs share a prefix" {
+    let u1 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0001" }
+    let u2 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0002" }
+    let entries = [
+        Entry { repo: "r", event: EventPush, updates: [u1], forwarded: false },
+        Entry { repo: "r", event: EventPush, updates: [u2], forwarded: false },
+    ]
+    let (me, full) = find_rejected(entries, "r", "refs/heads/main", "dead")
+    assert full == ""
+    assert me.is_none()
+    assert ambiguous_rejected_prefix(entries, "r", "refs/heads/main", "dead")
+}
+
+test "find_rejected is not ambiguous when the same SHA is rejected twice" {
+    let u1 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0000" }
+    let u2 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0000" }
+    let entries = [
+        Entry { repo: "r", event: EventPush, updates: [u1], forwarded: false },
+        Entry { repo: "r", event: EventPush, updates: [u2], forwarded: false },
+    ]
+    let (me, full) = find_rejected(entries, "r", "refs/heads/main", "dead")
+    assert full == "deadbeef0000"
+    assert me.is_some()
+    assert !ambiguous_rejected_prefix(entries, "r", "refs/heads/main", "dead")
+}
+
+test "find_rejected ignores forwarded pushes and other refs" {
+    let u = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0000" }
+    let fwd = Entry { repo: "r", event: EventPush, updates: [u], forwarded: true }
+    assert find_rejected([fwd], "r", "refs/heads/main", "dead").0.is_none()
+    let other = Entry { repo: "r", event: EventPush, updates: [Update { ref_name: "refs/heads/dev", new_oid: "deadbeef0000" }], forwarded: false }
+    assert find_rejected([other], "r", "refs/heads/main", "dead").0.is_none()
+}
+
+test "rate limits past max_pushes and warns only on the first of a series" {
+    let r = Rule { id: "RATE-LIMIT", enabled: true, color: Color.Red, max_pushes: 2, window: 3600 }
+    let cfg = cfg_with_rule("RATE-LIMIT", r)
+    let entries = [
+        Entry { event: EventPush, agent: "a", time: 100 },
+        Entry { event: EventPush, agent: "a", time: 200 },
+    ]
+    let (limited, finding, warn) = rate(cfg, entries, "a", 300)
+    assert limited
+    assert warn
+    assert finding.rule == "RATE-LIMIT"
+    assert finding.color == Color.Red
+    // A following push, whose last push was already rate-limited, is not warned.
+    let more = [
+        Entry { event: EventPush, agent: "a", time: 100 },
+        Entry { event: EventPush, agent: "a", time: 200 },
+        Entry { event: EventPush, agent: "a", time: 250, reason: ReasonRateLimited },
+    ]
+    let (limited2, _f2, warn2) = rate(cfg, more, "a", 300)
+    assert limited2
+    assert !warn2
+}
+
+test "rate stays quiet under max_pushes and when disabled" {
+    let r = Rule { id: "RATE-LIMIT", enabled: true, color: Color.Red, max_pushes: 5, window: 3600 }
+    let cfg = cfg_with_rule("RATE-LIMIT", r)
+    let (limited, _f, warn) = rate(cfg, [Entry { event: EventPush, agent: "a", time: 100 }], "a", 300)
+    assert !limited
+    assert !warn
+    let off = cfg_with_rule("RATE-LIMIT", Rule { id: "RATE-LIMIT", enabled: false, max_pushes: 1, window: 3600 })
+    let (limited2, _f2, warn2) = rate(off, [Entry { event: EventPush, agent: "a", time: 100 }], "a", 300)
+    assert !limited2
+    assert !warn2
+}
+
+test "streak turns yellow into red once max_yellow is crossed" {
+    let r = Rule { id: "RATE-YELLOW-STREAK", enabled: true, color: Color.Red, max_yellow: 1, window: 3600 }
+    let cfg = cfg_with_rule("RATE-YELLOW-STREAK", r)
+    let entries = [Entry { repo: "r", event: EventPush, verdict: "yellow", time: 100 }]
+    let (findings, color, line, crossed) = streak(cfg, entries, "r", 200, "p1", [], Color.Yellow)
+    assert crossed
+    assert color == Color.Red
+    assert findings.len() == 1
+    match line {
+        .Some(e) => assert e.event == EventStreak && e.repo == "r" && e.id == "p1"
+        .None => assert false
+    }
+}
+
+test "streak stays quiet while yellow count is within max_yellow" {
+    let r = Rule { id: "RATE-YELLOW-STREAK", enabled: true, color: Color.Red, max_yellow: 5, window: 3600 }
+    let cfg = cfg_with_rule("RATE-YELLOW-STREAK", r)
+    let entries = [Entry { repo: "r", event: EventPush, verdict: "yellow", time: 100 }]
+    let (findings, color, line, crossed) = streak(cfg, entries, "r", 200, "p1", [], Color.Yellow)
+    assert !crossed
+    assert color == Color.Yellow
+    assert findings.len() == 0
+    assert line.is_none()
+}
+
+test "an active streak forces red and a green push does not reset it" {
+    let r = Rule { id: "RATE-YELLOW-STREAK", enabled: true, color: Color.Red, max_yellow: 5, window: 3600 }
+    let cfg = cfg_with_rule("RATE-YELLOW-STREAK", r)
+    let entries = [
+        Entry { repo: "r", event: EventStreak },
+        Entry { repo: "r", event: EventPush, verdict: "green", time: 100 },
+    ]
+    // A green push during the streak: still red, warned, no new line.
+    let (findings, color, line, crossed) = streak(cfg, entries, "r", 200, "p1", [], Color.Green)
+    assert crossed
+    assert color == Color.Red
+    assert line.is_none()
+    assert findings.len() == 1
+    // The streak is still active after the green push.
+    assert streak_active(entries, "r")
+}
+
+test "streak does nothing when disabled" {
+    let cfg = cfg_with_rule("RATE-YELLOW-STREAK", Rule { id: "RATE-YELLOW-STREAK", enabled: false, max_yellow: 1, window: 3600 })
+    let entries = [Entry { repo: "r", event: EventPush, verdict: "yellow", time: 100 }]
+    let (findings, color, line, crossed) = streak(cfg, entries, "r", 200, "p1", [], Color.Yellow)
+    assert !crossed
+    assert color == Color.Yellow
+    assert findings.len() == 0
+    assert line.is_none()
+}

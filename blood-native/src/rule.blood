@@ -1,0 +1,61 @@
+namespace warden
+
+/// Rule is one rule with its compiled patterns and the limits the decision core
+/// reads. Zero is a real value for lookback, min_lines and max_skew.
+pub struct Rule {
+    pub id: str = ""
+    pub color: Color = Color.Green
+    pub enabled: bool = false
+    pub match_pats: Vec<regex.Matcher> = []
+    pub allow: Vec<regex.Matcher> = []
+    pub deny: Vec<regex.Matcher> = []
+    pub max_refs: i64 = 0
+    pub min_base64: i64 = 0
+    pub min_hex: i64 = 0
+    pub lookback: i64 = 0
+    pub max_age: i64 = 0
+    pub max_skew: i64 = 0
+    pub max_files: i64 = 0
+    pub max_lines: i64 = 0
+    pub max_bytes: i64 = 0
+    pub max_file_bytes: i64 = 0
+    pub max_commits: i64 = 0
+    pub max_deleted_files: i64 = 0
+    pub max_deleted_share: i64 = 0
+    pub min_lines: i64 = 0
+    pub max_pushes: i64 = 0
+    pub max_yellow: i64 = 0
+    pub window: i64 = 0
+}
+
+/// compile_pattern compiles a rule pattern. `matches` is already a whole-input
+/// test, so a pattern never matches a mere prefix (REQ-PG-042).
+pub fn compile_pattern(p: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(p, regex.CompileOptions {})?
+}
+
+/// any_match reports whether any matcher matches the whole subject.
+fn any_match(ms: [regex.Matcher], s: str) -> bool {
+    for m in ms {
+        if m.matches(s) { return true }
+    }
+    false
+}
+
+/// fires decides one subject (REQ-PG-041): a deny match always fires; otherwise
+/// the rule fires when triggered and no allow entry matches. Disabled never fires.
+pub fn fires(r: Rule, subject: str, triggered: bool) -> bool {
+    if !r.enabled { return false }
+    if any_match(r.deny.view_of(), subject) { return true }
+    triggered && !any_match(r.allow.view_of(), subject)
+}
+
+/// allowed reports whether subject is exempted by allow and not kept in by deny.
+pub fn allowed(r: Rule, subject: str) -> bool {
+    r.enabled && any_match(r.allow.view_of(), subject) && !any_match(r.deny.view_of(), subject)
+}
+
+/// matches reports whether subject matches the rule's match list.
+pub fn matches(r: Rule, subject: str) -> bool {
+    any_match(r.match_pats.view_of(), subject)
+}

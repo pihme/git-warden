@@ -1,0 +1,201 @@
+namespace warden
+
+// The CONTENT-* rules run over the cumulative diff (REQ-PG-044): the added
+// lines of every changed file plus the binary flag. They are event rules
+// (REQ-PG-041), so each is evaluated only where its trigger already fired —
+// `fires` is called only in those branches, which is what keeps a `deny` match
+// from firing an event rule whose trigger never happened.
+
+/// content_rules returns the CONTENT-SCANNER-ALLOW, CONTENT-INVISIBLE,
+/// CONTENT-BINARY, CONTENT-BLOB and CONTENT-PAGES-SCRIPT findings of a delta
+/// (REQ-PG-021..027). Pure: it never fails and reads nothing outside the delta.
+pub fn content_rules(cfg: Config, d: Delta) -> Vec<Finding> {
+    let out = Vec.new()
+    let allow_rule = rule(cfg, "CONTENT-SCANNER-ALLOW")
+    let invisible_rule = rule(cfg, "CONTENT-INVISIBLE")
+    let binary_rule = rule(cfg, "CONTENT-BINARY")
+    let blob_rule = rule(cfg, "CONTENT-BLOB")
+    let pages_rule = rule(cfg, "CONTENT-PAGES-SCRIPT")
+    let min_b64 = blob_rule.min_base64
+    let min_hex = blob_rule.min_hex
+    for rd in d.refs {
+        // CONTENT-PAGES-SCRIPT applies only on the configured Pages branch, and
+        // not to a delete or noop of it (REQ-PG-026).
+        let on_pages = cfg.pages_branch != "" &&
+            rd.ref_name == "refs/heads/${cfg.pages_branch}" &&
+            rd.kind != Kind.Delete && rd.kind != Kind.Noop
+        for fc in rd.files {
+            if fc.status == "D" || fc.new_mode == "160000" || fc.new_mode == "120000" { continue }
+            if fc.binary {
+                // Blood `str` is always valid UTF-8, so the Go CONTENT-BINARY
+                // "not valid UTF-8 text" half is unreachable here: the type
+                // system makes it structurally impossible. Only the git-level
+                // binary flag remains (REQ-PG-023).
+                if fires(binary_rule, fc.path, true) {
+                    out.push(Finding { rule: binary_rule.id.clone(), color: binary_rule.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "binary file added or changed" })
+                }
+                continue
+            }
+            for l in fc.lines {
+                // CONTENT-SCANNER-ALLOW (REQ-PG-021): an added line that names
+                // an inline secret-scanner exception.
+                let lower = std.text.ascii_lower_str(l.text)
+                if lower.contains("gitleaks:allow") || lower.contains("trufflehog:ignore") {
+                    if fires(allow_rule, fc.path, true) {
+                        out.push(Finding { rule: allow_rule.id.clone(), color: allow_rule.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "inline exception for the secret scanner" })
+                    }
+                }
+                // CONTENT-INVISIBLE (REQ-PG-022): a bidi control, zero-width
+                // char, BOM, or Unicode tag char. The BOM is tolerated only as
+                // the very first byte of the file (line 1, scalar 0).
+                let ci: u64 = 0
+                for c in l.text.chars() {
+                    if invisible(c) && !(c == 0xFEFF && l.no == 1 && ci == 0) {
+                        if fires(invisible_rule, fc.path, true) {
+                            out.push(Finding { rule: invisible_rule.id.clone(), color: invisible_rule.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "invisible or bidi control character U+${hex4(c)}" })
+                        }
+                        break
+                    }
+                    ci = ci + 1
+                }
+                // CONTENT-BLOB (REQ-PG-025): a long base64 or hex literal.
+                let (kind, n) = long_literal(l.text, min_b64, min_hex)
+                if kind != "" {
+                    let limit = if kind == "hex" { min_hex } else { min_b64 }
+                    if fires(blob_rule, fc.path, true) {
+                        out.push(Finding { rule: blob_rule.id.clone(), color: blob_rule.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "${kind} literal of ${n} characters (limit ${limit}); keep generated or encoded data out of the push" })
+                    }
+                }
+                // CONTENT-PAGES-SCRIPT (REQ-PG-026,027): a script or stylesheet
+                // from a host not already in the Pages branch's old tree.
+                if on_pages {
+                    for host in external_hosts(l.text) {
+                        let seen = if rd.hosts_read {
+                            match rd.hosts_in_tree.lookup(host) {
+                                .Some(v) => v
+                                .None => false
+                            }
+                        } else {
+                            // hosts_read is false: the old-tree host set was not
+                            // read. That is a fail-closed gap in the core, but
+                            // content_rules is pure and cannot fail, so an
+                            // unread host set counts as "not seen" (the rule
+                            // fires) rather than being treated as known.
+                            false
+                        }
+                        if !seen {
+                            if fires(pages_rule, fc.path, true) {
+                                out.push(Finding { rule: pages_rule.id.clone(), color: pages_rule.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), line: l.no, message: "script or stylesheet from new external host ${host} on the Pages branch" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// invisible reports whether r is a bidi control, zero-width character, BOM or
+/// Unicode tag character (REQ-PG-022).
+fn invisible(r: u32) -> bool {
+    if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) { return true }
+    if (r >= 0x200B && r <= 0x200D) || r == 0x2060 || r == 0xFEFF { return true }
+    if r >= 0xE0000 && r <= 0xE007F { return true }
+    false
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+fn is_b64(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+        c == 43 || c == 47 || c == 45 || c == 95 || c == 61
+}
+
+/// long_literal finds the longest run of hex or base64 characters on a line,
+/// preferring hex when both reach their limit (REQ-PG-025).
+fn long_literal(s: str, min_b64: i64, min_hex: i64) -> (str, i64) {
+    let hex_run: i64 = 0
+    let b64_run: i64 = 0
+    let max_hex: i64 = 0
+    let max_b64: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_hex(c) { hex_run = hex_run + 1 } else { hex_run = 0 }
+        if is_b64(c) { b64_run = b64_run + 1 } else { b64_run = 0 }
+        if hex_run > max_hex { max_hex = hex_run }
+        if b64_run > max_b64 { max_b64 = b64_run }
+    }
+    if max_hex >= min_hex { return ("hex", max_hex) }
+    if max_b64 >= min_b64 { return ("base64", max_b64) }
+    ("", 0)
+}
+
+/// hex4 formats a code point as at least four uppercase hex digits, matching
+/// the Go `U+%04X` finding message (U+200B, U+E007F, …).
+fn hex4(c: u32) -> str {
+    let n: u64 = c.to_u64()
+    let buf: Vec<u64> = Vec.new()
+    let t: u64 = n
+    while t > 0 {
+        buf.push(t % 16)
+        t = t / 16
+    }
+    while buf.len() < 4 { buf.push(0u64) }
+    let out: str = ""
+    let i: u64 = buf.len()
+    while i > 0 {
+        i = i - 1
+        let d: u64 = buf[i]
+        out.push_scalar(if d < 10 { (48 + d).to_u32() } else { (55 + d).to_u32() })
+    }
+    out
+}
+
+/// host_pattern compiles one of the fixed CONTENT-PAGES-SCRIPT patterns. The
+/// patterns are fixed and always compile; the `.None` branch is unreachable and
+/// only keeps `content_rules` pure.
+fn host_pattern(p: str) -> Option<regex.Matcher> {
+    try { .Some(regex.Matcher.compile(p, regex.CompileOptions {})?) }
+    catch { regex.Refused { .. } => .None }
+}
+
+/// external_hosts returns the lower-cased external hosts of the script and
+/// stylesheet URLs on a line (REQ-PG-026,027).
+fn external_hosts(text: str) -> Vec<str> {
+    let out = Vec.new()
+    let src = host_pattern("(?i)<script\\b[^>]*?\\bsrc\\s*=\\s*[\"']?([^\"'\\s>]+)")
+    let link = host_pattern("(?i)<link\\b[^>]*?\\bhref\\s*=\\s*[\"']?([^\"'\\s>]+)")
+    let host = host_pattern("(?i)^(?:https?:)?//([^/?#:]+)")
+    match (src, link, host) {
+        (.Some(s), .Some(l), .Some(h)) => {
+            collect_hosts(mut out, s, h, text)
+            collect_hosts(mut out, l, h, text)
+        }
+        _ => {}
+    }
+    out
+}
+
+/// collect_hosts extracts the hosts (group 1 of `host` over each URL matched by
+/// `re`) and appends them to `out`.
+fn collect_hosts(mut out: Vec<str>, re: regex.Matcher, host: regex.Matcher, text: str) {
+    let caps = re.captures_all(text)
+    for m in caps {
+        match m.get(1) {
+            .Some(sp) => {
+                let url = text[sp.lo..sp.hi].clone()
+                match host.captures(url) {
+                    .Some(hc) => match hc.get(1) {
+                        .Some(hsp) => out.push(std.text.ascii_lower_str(url[hsp.lo..hsp.hi].clone())),
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+}

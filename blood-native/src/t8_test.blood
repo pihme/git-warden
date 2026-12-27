@@ -1,0 +1,118 @@
+namespace warden
+
+test "ref_kind classifies create/noop/delete/ff/nonff/tag-move against real git" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("t8-refkind")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "c1"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        assert ref_kind(g, oid.clone(), ZeroOID.clone(), false)? == Kind.Create
+        assert ref_kind(g, oid.clone(), oid.clone(), false)? == Kind.Noop
+        assert ref_kind(g, ZeroOID.clone(), oid.clone(), false)? == Kind.Delete
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "c2"])?
+        let oid2 = line(g, ["rev-parse", "HEAD"])?
+        assert ref_kind(g, oid2.clone(), oid.clone(), false)? == Kind.FF
+        assert ref_kind(g, oid.clone(), oid2.clone(), false)? == Kind.NonFF
+        assert ref_kind(g, oid2.clone(), oid.clone(), true)? == Kind.TagMove
+    }
+}
+
+test "parse_commit reads parents, author, committer, signature and message" {
+    let raw = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nparent 1111111111111111111111111111111111111111\nparent 2222222222222222222222222222222222222222\nauthor A U Thor <a@e> 1700000000 +0100\ncommitter C O Mitter <c@e> 1700000001 +0100\ngpgsig -----BEGIN PGP SIGNATURE-----\n\nsubject line\n\nbody\n"
+    let c = parse_commit("3333333333333333333333333333333333333333", raw)?
+    assert c.oid == "3333333333333333333333333333333333333333"
+    assert c.parents.len() == 2
+    assert c.parents[0] == "1111111111111111111111111111111111111111"
+    assert c.parents[1] == "2222222222222222222222222222222222222222"
+    assert c.author == 1700000000
+    assert c.committer == 1700000001
+    assert c.signed
+    assert c.message == "subject line\n\nbody\n"
+}
+
+test "ident_time parses a committer ident" {
+    assert ident_time("Agent <a@b.c> 1700000000 +0100")? == 1700000000
+}
+
+test "parse_ls_remote reads the symref HEAD and skips peeled refs" {
+    let out = "ref: refs/heads/main\tHEAD\n"
+    out.push("1111111111111111111111111111111111111111\tHEAD\n")
+    out.push("1111111111111111111111111111111111111111\trefs/heads/main\n")
+    out.push("2222222222222222222222222222222222222222\trefs/tags/v1\n")
+    out.push("2222222222222222222222222222222222222222\trefs/tags/v1^{}\n")
+    let (refs, head) = parse_ls_remote(out)
+    assert head == "refs/heads/main"
+    assert refs.lookup("refs/heads/main").unwrap_or("") == "1111111111111111111111111111111111111111"
+    assert refs.lookup("refs/tags/v1").unwrap_or("") == "2222222222222222222222222222222222222222"
+    assert refs.lookup("HEAD").is_none()
+    assert refs.lookup("refs/tags/v1^{}").is_none()
+}
+
+test "remote_oids returns sorted unique head/tag oids" {
+    let m = Map.new<str, str>()
+    m.insert("refs/heads/main", "bbb")
+    m.insert("refs/tags/v1", "aaa")
+    m.insert("refs/heads/dev", "bbb")
+    m.insert("refs/notes/x", "ccc")
+    let oids = remote_oids(m)
+    assert oids.len() == 2
+    assert oids[0] == "aaa"
+    assert oids[1] == "bbb"
+}
+
+test "rev_input emits include and --not exclude" {
+    assert rev_input(["a"], []) == "a\n"
+    assert rev_input(["a"], ["b"]) == "a\n--not\nb\n"
+}
+
+test "batch_check and batch_commits read objects over stdin" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("t8-batch")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "hello"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let cs = batch_commits(g, [oid.clone()])?
+        assert cs.len() == 1
+        assert cs[0].oid == oid
+        assert cs[0].message == "hello\n"
+        let sizes = batch_check(g, [oid.clone()])?
+        assert sizes.lookup(oid.clone()).is_some()
+    }
+}
+
+test "normalize turns a create into a delta with one file and one commit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("t8-normalize")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        std.sys.write_text("${dir}/a.txt", "hello\n")?
+        run(g, ["add", "a.txt"])?
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "c1"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let u = Update { ref_name: "refs/heads/main", new_oid: oid.clone(), old_oid: ZeroOID.clone() }
+        let d = normalize(g, [u], Map.new<str, str>(), 1700000000, 5)?
+        assert d.refs.len() == 1
+        assert d.refs[0].kind == Kind.Create
+        assert d.refs[0].old_oid == ZeroOID
+        assert d.refs[0].new_commit == oid
+        assert d.refs[0].base == EmptyTree
+        assert d.refs[0].files.len() == 1
+        assert d.refs[0].files[0].path == "a.txt"
+        assert d.refs[0].files[0].added == 1
+        assert d.refs[0].files[0].lines.len() == 1
+        assert d.refs[0].files[0].lines[0].text == "hello"
+        assert d.refs[0].commits.len() == 1
+        assert d.commits.len() == 1
+        assert d.commits[0].oid == oid
+        // a create has no old commit, so the lookback read stays quiet
+        assert !d.refs[0].lookback_read
+    }
+}

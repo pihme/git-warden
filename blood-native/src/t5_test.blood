@@ -1,0 +1,162 @@
+namespace warden
+
+test "CONTENT-SCANNER-ALLOW fires on an inline exception in an added line" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let fc = FileChange {
+        status: "A",
+        path: "a.go",
+        new_mode: "100644",
+        lines: [
+            Line { no: 1, text: "k := 1 // GITLEAKS:ALLOW\n" },
+            Line { no: 2, text: "x = 1  # trufflehog:ignore\n" },
+            Line { no: 3, text: "plain text\n" },
+        ],
+    }
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, files: [fc] }] }
+    let fs = content_rules(cfg, d)
+    assert fs.len() == 2
+    assert fs[0].rule == "CONTENT-SCANNER-ALLOW"
+    assert fs[0].color == Color.Red
+    assert fs[0].path == "a.go"
+    assert fs[0].line == 1
+    assert fs[1].line == 2
+}
+
+test "CONTENT-INVISIBLE fires on bidi, zero-width, non-first BOM and tag chars" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let fc = FileChange {
+        status: "A",
+        path: "a.txt",
+        new_mode: "100644",
+        lines: [
+            Line { no: 1, text: "\u{202A}bidi" },   // bidi control
+            Line { no: 2, text: "x\u{200B}y" },     // zero-width space
+            Line { no: 3, text: "x\u{FEFF}y" },     // BOM not at the first byte
+            Line { no: 4, text: "\u{E0000}tag" },   // Unicode tag character
+        ],
+    }
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, files: [fc] }] }
+    let fs = content_rules(cfg, d)
+    assert fs.len() == 4
+    for f in fs {
+        assert f.rule == "CONTENT-INVISIBLE"
+        assert f.color == Color.Red
+    }
+    assert fs[0].line == 1
+    assert fs[0].message.contains("U+202A")
+    assert fs[2].line == 3
+    assert fs[2].message.contains("U+FEFF")
+}
+
+test "a BOM at the very first byte of the file is not invisible" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let fc = FileChange {
+        status: "A",
+        path: "a.txt",
+        new_mode: "100644",
+        lines: [Line { no: 1, text: "\u{FEFF}start" }],
+    }
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, files: [fc] }] }
+    assert content_rules(cfg, d).len() == 0
+}
+
+test "CONTENT-BINARY fires on a binary file" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let fc = FileChange { status: "A", path: "bin.dat", new_mode: "100644", binary: true }
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, files: [fc] }] }
+    let fs = content_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "CONTENT-BINARY"
+    assert fs[0].color == Color.Yellow
+}
+
+test "CONTENT-BLOB fires on a 200-char base64 run and a 100-char hex run" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let b64 = std.text.repeat("QUJD", 50u64)
+    let hx = std.text.repeat("ab", 50u64)
+    let fc = FileChange {
+        status: "A",
+        path: "blob.txt",
+        new_mode: "100644",
+        lines: [
+            Line { no: 1, text: b64 },
+            Line { no: 2, text: hx },
+        ],
+    }
+    let d = Delta { refs: [RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, files: [fc] }] }
+    let fs = content_rules(cfg, d)
+    assert fs.len() == 2
+    assert fs[0].rule == "CONTENT-BLOB"
+    assert fs[0].color == Color.Yellow
+    assert fs[0].line == 1
+    assert fs[0].message.contains("base64 literal of 200 characters")
+    assert fs[1].line == 2
+    assert fs[1].message.contains("hex literal of 100 characters")
+}
+
+test "CONTENT-PAGES-SCRIPT fires on a new host but not a known one" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let tree = Map.new<str, bool>()
+    tree.insert("known.example", true)
+    let fc = FileChange {
+        status: "A",
+        path: "page.html",
+        new_mode: "100644",
+        lines: [
+            Line { no: 1, text: "<script src=\"https://new.example/x.js\"></script>" },
+            Line { no: 2, text: "<link href=\"https://known.example/s.css\">" },
+        ],
+    }
+    let rd = RefDelta { ref_name: "refs/heads/gh-pages", kind: Kind.FF, files: [fc], hosts_read: true, hosts_in_tree: tree }
+    let d = Delta { refs: [rd] }
+    let fs = content_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "CONTENT-PAGES-SCRIPT"
+    assert fs[0].color == Color.Yellow
+    assert fs[0].line == 1
+    assert fs[0].message.contains("new.example")
+}
+
+test "CONTENT-PAGES-SCRIPT stays quiet off the Pages branch" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let fc = FileChange {
+        status: "A",
+        path: "page.html",
+        new_mode: "100644",
+        lines: [Line { no: 1, text: "<script src=\"https://new.example/x.js\"></script>" }],
+    }
+    let rd = RefDelta { ref_name: "refs/heads/main", kind: Kind.FF, files: [fc], hosts_read: true }
+    let d = Delta { refs: [rd] }
+    assert content_rules(cfg, d).len() == 0
+}
+
+test "CONTENT-PAGES-SCRIPT treats an unread host set as unseen" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let fc = FileChange {
+        status: "A",
+        path: "page.html",
+        new_mode: "100644",
+        lines: [Line { no: 1, text: "<script src=\"https://new.example/x.js\"></script>" }],
+    }
+    // hosts_read is false: the host counts as new (fail-closed gap, T5 is pure)
+    let rd = RefDelta { ref_name: "refs/heads/gh-pages", kind: Kind.FF, files: [fc] }
+    let d = Delta { refs: [rd] }
+    let fs = content_rules(cfg, d)
+    assert fs.len() == 1
+    assert fs[0].rule == "CONTENT-PAGES-SCRIPT"
+}
+
+test "an empty pages_branch disables CONTENT-PAGES-SCRIPT" {
+    let m = Map.new<str, Rule>()
+    m.insert("CONTENT-PAGES-SCRIPT", Rule { id: "CONTENT-PAGES-SCRIPT", enabled: true, color: Color.Yellow })
+    let cfg = Config { pages_branch: "", rules: m }
+    let fc = FileChange {
+        status: "A",
+        path: "page.html",
+        new_mode: "100644",
+        lines: [Line { no: 1, text: "<script src=\"https://new.example/x.js\"></script>" }],
+    }
+    let rd = RefDelta { ref_name: "refs/heads/gh-pages", kind: Kind.FF, files: [fc], hosts_read: true }
+    let d = Delta { refs: [rd] }
+    assert content_rules(cfg, d).len() == 0
+}

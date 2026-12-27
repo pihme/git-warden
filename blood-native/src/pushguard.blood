@@ -1,0 +1,190 @@
+namespace warden
+
+/// Decision is what the guard does with one ref of a push.
+@derive(Copy, Eq, Show)
+pub enum Decision {
+    Recheck
+    Forward
+    Stale
+}
+
+/// Admission is the classification of one update against the journal and the
+/// fresh remote tips.
+pub struct Admission {
+    pub update: Update = Update {}
+    pub decision: Decision = Decision.Recheck
+    pub lease: str = ""
+}
+
+// ---- evaluate ----
+
+/// evaluate runs the six deterministic rule groups (CONTENT-SECRET is added
+/// separately, since it needs gitleaks), concatenates their findings, dedups
+/// them and sorts by (ref_name, rule).
+pub fn evaluate(cfg: Config, d: Delta) -> Vec<Finding> fails { EvalError } {
+    let findings = Vec.new()
+    concat(mut findings, ref_rules(cfg, d))
+    concat(mut findings, path_rules(cfg, d))
+    concat(mut findings, mode_rules(cfg, d))
+    concat(mut findings, content_rules(cfg, d))
+    concat(mut findings, meta_rules(cfg, d)?)
+    concat(mut findings, size_rules(cfg, d)?)
+    let findings = dedup(findings)
+    findings.sort_by { (a, b) -> Ordering => if a.ref_name != b.ref_name { a.ref_name.cmp(b.ref_name) } else { a.rule.cmp(b.rule) } }
+    findings
+}
+
+/// concat appends every finding of src to out.
+fn concat(mut out: Vec<Finding>, src: Vec<Finding>) {
+    for f in src {
+        out.push(f.clone())
+    }
+}
+
+/// finding_key is the dedup key of a finding (REQ-PG-002: one finding per
+/// rule, ref, path, line, commit and message).
+fn finding_key(f: Finding) -> str {
+    "${f.rule}|${f.ref_name}|${f.path}|${f.line}|${f.commit}|${f.message}"
+}
+
+/// dedup drops later findings whose key was already seen.
+fn dedup(src: Vec<Finding>) -> Vec<Finding> {
+    let seen = Set.new()
+    let out = Vec.new()
+    for f in src {
+        let key = finding_key(f.clone())
+        if seen.contains(key.clone()) { continue }
+        seen.insert(key)
+        out.push(f.clone())
+    }
+    out
+}
+
+// ---- verdict ----
+
+/// verdict is the worst color of the findings, green when there are none
+/// (REQ-PG-001,002,003).
+pub fn verdict(findings: [Finding]) -> Color {
+    let v = Color.Green
+    for f in findings {
+        if worse(f.color, v) { v = f.color }
+    }
+    v
+}
+
+// ---- admit ----
+
+/// admit classifies every update once against the journal and the fresh remote
+/// tips (REQ-PG-003,005). A missing ref is the zero OID. An update with an
+/// open approval is Forward when the recorded lease matches the fresh tip and
+/// Stale when it differs; without an open approval it is Recheck.
+pub fn admit(entries: [Entry], repo: str, updates: [Update], tips: Map<str, str>) -> Vec<Admission> {
+    let out = Vec.new()
+    for u in updates {
+        let tip = match tips.lookup(u.ref_name.clone()) {
+            .Some(t) => t
+            .None => ZeroOID.clone()
+        }
+        let tip = if tip == "" { ZeroOID.clone() } else { tip }
+        let a = Admission { update: u.clone(), decision: Decision.Recheck, lease: tip.clone() }
+        let (old, ok) = approval_lease(entries, repo.clone(), u.ref_name.clone(), u.new_oid.clone())
+        if !ok {
+            out.push(a)
+            continue
+        }
+        let old = if old == "" { ZeroOID.clone() } else { old }
+        a.lease = old.clone()
+        a.decision = if tip != old { Decision.Stale } else { Decision.Forward }
+        out.push(a)
+    }
+    out
+}
+
+// ---- forward ----
+
+/// lease_rule maps a ref kind to the rule that must have explicitly allowed it
+/// before the guard forwards it with a lease (REQ-PG-003).
+fn lease_rule(kind: Kind) -> Option<str> {
+    match kind {
+        Kind.NonFF => .Some("REF-NON-FF")
+        Kind.TagMove => .Some("REF-TAG-MOVE")
+        Kind.Delete => .Some("REF-DELETE")
+        _ => .None
+    }
+}
+
+/// forward_args builds the git push arguments for the checked updates. It never
+/// uses --force (REQ-PG-003). A non-fast-forward, tag move or delete gets
+/// --force-with-lease=<ref>:<lease> when that ref's admission is Forward or the
+/// rule's allow list exempts the ref.
+pub fn forward_args(url: str, atomic: bool, refs: [RefDelta], admitted: [Admission], cfg: Config) -> Vec<str> {
+    let by_ref = Map.new<str, Admission>()
+    for a in admitted {
+        by_ref.insert(a.update.ref_name.clone(), a.clone())
+    }
+    let opts = Vec.new()
+    opts.push("push")
+    opts.push("--porcelain")
+    if atomic { opts.push("--atomic") }
+    let specs = Vec.new()
+    for rd in refs {
+        if rd.kind == Kind.Noop { continue }
+        match lease_rule(rd.kind) {
+            .Some(rid) => match by_ref.lookup(rd.ref_name.clone()) {
+                .Some(a) => if a.decision == Decision.Forward || allowed(rule(cfg, rid.clone()), rd.ref_name.clone()) {
+                    opts.push("--force-with-lease=${rd.ref_name}:${a.lease}")
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        if rd.kind == Kind.Delete {
+            specs.push(":${rd.ref_name}")
+        } else {
+            specs.push("${rd.new_oid}:${rd.ref_name}")
+        }
+    }
+    if specs.len() == 0 { return [] }
+    let out = Vec.new()
+    for o in move opts { out.push(o) }
+    out.push(url.clone())
+    for s in move specs { out.push(s) }
+    out
+}
+
+// ---- messages ----
+
+/// Messages the agent sees.
+pub const MsgInternal: str = "internal error, try again later"
+pub const MsgRateLimited: str = "rate limited, try later"
+pub const MsgUnknownRepo: str = "rejected: unknown repo"
+pub const MsgRemoteMoved: str = "Remote moved since approval"
+
+/// msg_waiting is the whole response to a red push (REQ-PG-001).
+pub fn msg_waiting(id: str) -> str { "rejected: waiting for a human (push ${id})" }
+
+// ---- parse ----
+
+/// parse_updates reads "old new ref" lines of the pre-receive hook. A line with
+/// anything but three fields fails closed (REQ-PG-004).
+pub fn parse_updates(input: str) -> Vec<Update> fails { EvalError } {
+    let out = Vec.new()
+    for line in input.split("\n") {
+        let f = push_fields(line.clone())
+        if f.len() == 0 { continue }
+        if f.len() != 3 {
+            fail EvalError { message: "malformed pre-receive line \"${line}\"" }
+        }
+        out.push(Update { old_oid: f[0].clone(), new_oid: f[1].clone(), ref_name: f[2].clone() })
+    }
+    out
+}
+
+/// push_fields splits on spaces and drops empty parts.
+fn push_fields(s: str) -> Vec<str> {
+    let out = Vec.new()
+    for t in s.split(" ") {
+        if t != "" { out.push(t.clone()) }
+    }
+    out
+}

@@ -1,0 +1,91 @@
+namespace warden
+
+/// Kind is the kind of a ref change, computed against the remote's state.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Create
+    Delete
+    FF
+    NonFF
+    TagMove
+    Noop
+}
+
+/// Update is one ref update of a push (the standalone form the journal stores).
+pub struct Update {
+    pub ref_name: str = ""
+    pub old_oid: str = ""
+    pub new_oid: str = ""
+    pub kind: Kind = Kind.Noop
+}
+
+/// Commit is the metadata of one commit. Times are unix seconds.
+pub struct Commit {
+    pub oid: str = ""
+    pub parents: Vec<str> = []
+    pub author: i64 = 0
+    pub committer: i64 = 0
+    pub signed: bool = false
+    pub message: str = ""
+}
+
+/// Line is one added line of the cumulative diff.
+pub struct Line {
+    pub no: i64 = 0
+    pub text: str = ""
+}
+
+/// FileChange is one entry of the cumulative diff.
+pub struct FileChange {
+    pub status: str = ""
+    pub path: str = ""
+    pub old_path: str = ""
+    pub old_mode: str = ""
+    pub new_mode: str = ""
+    pub added: i64 = 0
+    pub deleted: i64 = 0
+    pub binary: bool = false
+    pub new_size: i64 = 0
+    pub lines: Vec<Line> = []
+    pub old_lines: i64 = 0
+    pub old_lines_ok: bool = false
+}
+
+/// RefDelta is the normalised change of one ref.
+pub struct RefDelta {
+    pub ref_name: str = ""
+    pub old_oid: str = ""
+    pub new_oid: str = ""
+    pub old_commit: str = ""
+    pub new_commit: str = ""
+    pub base: str = ""
+    pub kind: Kind = Kind.Noop
+    pub files: Vec<FileChange> = []
+    pub commits: Vec<Commit> = []
+    pub hosts_read: bool = false
+    pub hosts_in_tree: Map<str, bool> = Map.new()
+    pub lookback_read: bool = false
+    pub signed_history: bool = false
+    pub new_bytes: i64 = 0
+}
+
+/// Delta is a normalised push, enough for the decision core.
+pub struct Delta {
+    pub refs: Vec<RefDelta> = []
+    pub commits: Vec<Commit> = []
+    pub remote: Map<str, str> = Map.new()
+    pub default_branch: str = ""
+    pub now: i64 = 0
+    pub parent_committer: Map<str, i64> = Map.new()
+}
+
+/// Finding is one rule hit.
+pub struct Finding {
+    pub rule: str = ""
+    pub ref_name: str = ""
+    pub path: str = ""
+    pub commit: str = ""
+    pub message: str = ""
+    pub color: Color = Color.Green
+    pub line: i64 = 0
+}

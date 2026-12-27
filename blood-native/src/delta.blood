@@ -1,0 +1,490 @@
+namespace warden
+
+/// EmptyTree is the SHA-1 empty tree object — the cumulative-diff base for a
+/// created ref, which has no earlier commit to diff against.
+pub const EmptyTree: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// ---- small string helpers ----
+
+/// find_opt wraps str.find's NotFound failure as an Option.
+fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { _ => .None }
+}
+
+/// cut_once splits s at the first occurrence of sep.
+fn cut_once(s: str, sep: str) -> (str, str) {
+    match find_opt(s, sep) {
+        .Some(i) => (s[0..i].clone(), s[i + sep.len()..].clone())
+        .None => (s.clone(), "")
+    }
+}
+
+/// last_index_of returns the last index of byte ch, or -1.
+fn last_index_of(s: str, ch: u8) -> i64 {
+    let n = s.len()
+    let i = n
+    while i > 0 {
+        i = i - 1
+        if s.byte(i) == ch { return i.to_i64() }
+    }
+    -1
+}
+
+/// fields splits on spaces and drops empty parts (the space-separated
+/// diff-tree --raw / cat-file --batch headers).
+fn fields(s: str) -> Vec<str> {
+    let out = Vec.new()
+    for t in s.split(" ") {
+        if t != "" { out.push(t.clone()) }
+    }
+    out
+}
+
+/// splitn splits s on sep into at most n parts (like strings.SplitN).
+fn splitn(s: str, sep: str, n: i64) -> Vec<str> {
+    let out = Vec.new()
+    if n <= 0 { return out }
+    if n == 1 { out.push(s.clone()); return out }
+    let rest = s.clone()
+    let count: i64 = 0
+    while count < n - 1 {
+        match find_opt(rest, sep) {
+            .Some(i) => {
+                out.push(rest[0..i].clone())
+                rest = rest[i + sep.len()..].clone()
+                count = count + 1
+            }
+            .None => { out.push(rest.clone()); return out }
+        }
+    }
+    out.push(rest.clone())
+    out
+}
+
+/// unquote strips one pair of surrounding double quotes.
+fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+/// diff_header_path extracts the path from a git diff "+++ …" / "--- …"
+/// payload (strips the timestamp, C-quoting and a/ b/ prefixes).
+fn diff_header_path(p: str) -> str {
+    let p2 = match find_opt(p, "\t") {
+        .Some(i) => p[0..i].clone()
+        .None => p.clone()
+    }
+    let p3 = if p2.starts_with("\"") { unquote(p2) } else { p2 }
+    if p3 == "/dev/null" { return "" }
+    if p3.starts_with("a/") || p3.starts_with("b/") { return p3[2..].clone() }
+    p3
+}
+
+/// hunk_start returns the first new line number of "@@ -a,b +c,d @@".
+fn hunk_start(h: str) -> i64 {
+    let i = match find_opt(h, " +") { .Some(i) => i, .None => return 0 }
+    let s = h[i + 2..]
+    let j = match find_opt(s, " ") { .Some(j) => j, .None => s.len() }
+    let s2 = s[0..j]
+    let j2 = match find_opt(s2, ",") { .Some(j) => j, .None => s2.len() }
+    try { std.num.parse_i64(s2[0..j2].clone())? } catch { _ => 0 }
+}
+
+/// join_lines joins oids into one newline-terminated string for --batch stdin.
+fn join_lines(oids: Vec<str>) -> str {
+    let s = std.text.join(oids, "\n")
+    s.push("\n")
+    s
+}
+
+/// find_byte_from returns the first index of byte b at or after `from`.
+fn find_byte_from(s: str, b: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+// ---- commit metadata ----
+
+/// ident_time parses the timestamp of "Name <email> 1700000000 +0100".
+pub fn ident_time(ident: str) -> i64 fails { EvalError } {
+    let i = last_index_of(ident, 62)
+    if i < 0 { fail EvalError { message: "malformed ident" } }
+    let rest = ident[(i + 1).to_u64()..]
+    let ts = cut_once(rest.trim(), " ").0
+    if ts == "" { fail EvalError { message: "missing timestamp" } }
+    try { std.num.parse_i64(ts)? }
+    catch { _ => fail EvalError { message: "bad timestamp" } }
+}
+
+/// parse_commit parses a raw commit object into a Commit.
+pub fn parse_commit(oid: str, raw: str) -> Commit fails { EvalError } {
+    let c = Commit { oid: oid.clone() }
+    let (head, msg) = cut_once(raw, "\n\n")
+    c.message = msg
+    for l in head.split("\n") {
+        let (key, val) = cut_once(l, " ")
+        match key {
+            "parent" => c.parents.push(val)
+            "author" => c.author = ident_time(val)?
+            "committer" => c.committer = ident_time(val)?
+            "gpgsig" => c.signed = true
+            "gpgsig-sha256" => c.signed = true
+            _ => {}
+        }
+    }
+    c
+}
+
+// ---- the remote state ----
+
+/// remote_oids returns the sorted unique oids of heads and tags in remote.
+pub fn remote_oids(remote: Map<str, str>) -> Vec<str> {
+    let seen = Set.new()
+    let out = Vec.new()
+    for (name, oid) in remote.entries() {
+        if (name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) && !seen.contains(oid.clone()) {
+            seen.insert(oid.clone())
+            out.push(oid.clone())
+        }
+    }
+    out.sort_by { (a, b) -> Ordering => a.cmp(b) }
+    out
+}
+
+/// rev_input is rev-list --stdin input for "<include...> --not <exclude...>".
+pub fn rev_input(include: [str], exclude: [str]) -> str {
+    let out = "".clone()
+    for o in include { out.push(o); out.push("\n") }
+    if exclude.len() > 0 {
+        out.push("--not\n")
+        for o in exclude { out.push(o); out.push("\n") }
+    }
+    out
+}
+
+/// parse_ls_remote parses the output of `git ls-remote --symref`. It returns
+/// the ref map (name -> oid, with the `^{}` peeled entries and HEAD dropped)
+/// and the symref target of HEAD (REQ-PG-045).
+pub fn parse_ls_remote(out: str) -> (Map<str, str>, str) {
+    let refs = Map.new<str, str>()
+    let head = "".clone()
+    for l in split_lines(out) {
+        let (oid, name) = cut_once(l, "\t")
+        if name == "" { continue }
+        if oid.starts_with("ref: ") {
+            if name == "HEAD" { head = oid[5..].clone() }
+            continue
+        }
+        if name.ends_with("^{}") || name == "HEAD" { continue }
+        refs.insert(name, oid)
+    }
+    (refs, head)
+}
+
+// ---- git plumbing helpers ----
+
+/// peel resolves oid to a commit; anything else fails closed.
+pub fn peel(g: Git, oid: str) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    run(g, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${oid}^{commit}"])?.trim()
+}
+
+/// is_ancestor reports whether a is an ancestor of b (exit 1 is "not ancestor").
+pub fn is_ancestor(g: Git, a: str, b: str) -> bool needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    try {
+        run(g, ["merge-base", "--is-ancestor", a.clone(), b.clone()])?
+        true
+    } catch {
+        GitError { exit_code, .. } if exit_code == 1 => false
+        _ => ?
+    }
+}
+
+/// merge_base returns the merge base of a and b, or "" when there is none.
+pub fn merge_base(g: Git, a: str, b: str) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    try {
+        line(g, ["merge-base", a.clone(), b.clone()])?
+    } catch {
+        GitError { exit_code, .. } if exit_code == 1 => ""
+        _ => ?
+    }
+}
+
+/// ref_kind computes the kind of a ref update against the remote's state.
+pub fn ref_kind(g: Git, new_oid: str, old_oid: str, is_tag: bool) -> Kind needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    if is_zero(new_oid) && is_zero(old_oid) { return Kind.Noop }
+    if is_zero(new_oid) { return Kind.Delete }
+    if new_oid == old_oid { return Kind.Noop }
+    let nc = peel(g, new_oid.clone())?
+    if is_zero(old_oid) { return Kind.Create }
+    let oc = peel(g, old_oid.clone())?
+    if is_tag { return Kind.TagMove }
+    if is_ancestor(g, oc, nc)? { return Kind.FF }
+    Kind.NonFF
+}
+
+// ---- the cumulative diff ----
+
+/// parse_raw parses diff-tree --raw -z output into FileChanges.
+fn parse_raw(raw: str) -> Vec<FileChange> fails { EvalError } {
+    let parts = raw.split("\0")
+    let out = Vec.new()
+    let i: u64 = 0
+    let n = parts.len()
+    while i < n {
+        let head = parts[i]
+        if head == "" { i = i + 1; continue }
+        if !head.starts_with(":") {
+            fail EvalError { message: "diff-tree: unexpected raw entry \"${head}\"" }
+        }
+        let fs = fields(head[1..].clone())
+        if fs.len() != 5 || i + 1 >= n {
+            fail EvalError { message: "diff-tree: malformed raw entry \"${head}\"" }
+        }
+        let fc = FileChange {
+            old_mode: fs[0].clone(),
+            new_mode: fs[1].clone(),
+            status: fs[4][0..1].clone(),
+        }
+        i = i + 1
+        fc.path = parts[i].clone()
+        if fc.status == "R" || fc.status == "C" {
+            if i + 1 >= n {
+                fail EvalError { message: "diff-tree: malformed rename entry \"${head}\"" }
+            }
+            i = i + 1
+            fc.old_path = fc.path.clone()
+            fc.path = parts[i].clone()
+            if fc.status == "C" {
+                fc.status = "A"
+                fc.old_path = ""
+            }
+        }
+        out.push(fc)
+        i = i + 1
+    }
+    out
+}
+
+/// Numstat is the added/deleted count of one numstat entry.
+struct Numstat {
+    added: i64 = 0
+    deleted: i64 = 0
+    binary: bool = false
+}
+
+/// parse_numstat parses diff-tree --numstat -z output.
+fn parse_numstat(raw: str) -> Map<str, Numstat> fails { EvalError } {
+    let parts = raw.split("\0")
+    let out = Map.new<str, Numstat>()
+    let i: u64 = 0
+    let n = parts.len()
+    while i < n {
+        let entry = parts[i]
+        if entry == "" { i = i + 1; continue }
+        let f = splitn(entry.clone(), "\t", 3)
+        if f.len() != 3 {
+            fail EvalError { message: "diff-tree: malformed numstat entry \"${entry}\"" }
+        }
+        let s = Numstat {}
+        if f[0] == "-" && f[1] == "-" {
+            s.binary = true
+        } else {
+            s.added = try { std.num.parse_i64(f[0].clone())? } catch { _ => fail EvalError { message: "diff-tree: malformed numstat entry \"${entry}\"" } }
+            s.deleted = try { std.num.parse_i64(f[1].clone())? } catch { _ => fail EvalError { message: "diff-tree: malformed numstat entry \"${entry}\"" } }
+        }
+        let path = f[2].clone()
+        if path == "" {
+            if i + 2 >= n {
+                fail EvalError { message: "diff-tree: malformed numstat rename \"${entry}\"" }
+            }
+            i = i + 2
+            out.insert(parts[i].clone(), s)
+        } else {
+            out.insert(path, s)
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// diff_files runs diff-tree --raw and --numstat with rename detection and
+/// joins the per-file added/deleted counts onto each change.
+pub fn diff_files(g: Git, base: str, head: str) -> Vec<FileChange> needs { std.sys.Process } fails { GitError, std.sys.IoError, EvalError } {
+    let raw = run(g, ["diff-tree", "-r", "-z", "-M", "--no-commit-id", "--raw", "--no-abbrev", base.clone(), head.clone()])?
+    let files = parse_raw(raw)?
+    let num = run(g, ["diff-tree", "-r", "-z", "-M", "--no-commit-id", "--numstat", base.clone(), head.clone()])?
+    let stats = parse_numstat(num)?
+    for i in 0..files.len() {
+        let s = match stats.lookup(files[i].path.clone()) {
+            .Some(s) => s
+            .None => fail EvalError { message: "diff-tree: numstat missing for \"${files[i].path}\"" }
+        }
+        files[i].added = s.added
+        files[i].deleted = s.deleted
+        files[i].binary = s.binary
+    }
+    files
+}
+
+/// added_lines parses the -U0 patch of the cumulative diff into added lines.
+pub fn added_lines(g: Git, base: str, head: str) -> Map<str, Vec<Line>> needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = run(g, ["diff-tree", "-r", "-p", "-M", "-U0", "--no-commit-id", "--no-color",
+        "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base.clone(), head.clone()])?
+    let res = Map.new<str, Vec<Line>>()
+    let path: str = "".clone()
+    let no: i64 = 0
+    let in_header: bool = false
+    for l in out.split("\n") {
+        if l.starts_with("diff --git ") {
+            path = ""
+            in_header = true
+        } else if in_header && l.starts_with("+++ ") {
+            path = diff_header_path(l[4..].clone())
+        } else if l.starts_with("@@ ") {
+            in_header = false
+            no = hunk_start(l.clone())
+        } else if in_header {
+            // skip the header lines
+        } else if l.starts_with("+") {
+            if path != "" {
+                let line = Line { no: no, text: l[1..].clone() }
+                let v = match res.lookup(path.clone()) {
+                    .Some(v) => v
+                    .None => Vec.new()
+                }
+                v.push(line)
+                res.insert(path.clone(), v)
+            }
+            no = no + 1
+        }
+    }
+    res
+}
+
+// ---- commit batches ----
+
+/// batch_check returns the object sizes of the given oids.
+pub fn batch_check(g: Git, oids: [str]) -> Map<str, i64> needs { std.sys.Process } fails { GitError, std.sys.IoError, EvalError } {
+    let out = Map.new<str, i64>()
+    if oids.len() == 0 { return out }
+    let res = run_input(g, ["cat-file", "--batch-check=%(objectname) %(objectsize)"], join_lines(oids.to_vec()))?
+    for l in split_lines(res) {
+        let f = fields(l.clone())
+        if f.len() == 2 && f[1] == "missing" {
+            fail EvalError { message: "object ${f[0]} missing" }
+        }
+        if f.len() != 2 { fail EvalError { message: "cat-file: unexpected \"${l}\"" } }
+        let n = try { std.num.parse_i64(f[1].clone())? } catch { _ => fail EvalError { message: "cat-file: unexpected \"${l}\"" } }
+        out.insert(f[0].clone(), n)
+    }
+    out
+}
+
+/// batch_commits reads the metadata of the given commit oids.
+pub fn batch_commits(g: Git, oids: [str]) -> Vec<Commit> needs { std.sys.Process } fails { GitError, std.sys.IoError, EvalError } {
+    let res = Vec.new()
+    if oids.len() == 0 { return res }
+    let out = run_input(g, ["cat-file", "--batch"], join_lines(oids.to_vec()))?
+    let pos: u64 = 0
+    for _ in oids {
+        let hdr_end = match find_byte_from(out, 10, pos) {
+            .Some(i) => i
+            .None => fail EvalError { message: "cat-file --batch: unexpected end" }
+        }
+        let header = out[pos..hdr_end].clone()
+        let f = fields(header.clone())
+        if f.len() != 3 || f[1] != "commit" {
+            fail EvalError { message: "cat-file --batch: unexpected \"${header}\"" }
+        }
+        let size = try { std.num.parse_i64(f[2].clone())? } catch { _ => fail EvalError { message: "cat-file --batch: bad size" } }
+        let body_start = hdr_end + 1
+        let body_end = body_start + size.to_u64()
+        let c = parse_commit(f[0].clone(), out[body_start..body_end].clone())?
+        res.push(c)
+        pos = body_end + 1
+    }
+    res
+}
+
+/// signed_history reports whether the last n first-parent commits of start all
+/// carry a signature. With fewer than n commits the rule stays quiet.
+fn signed_history(g: Git, start: str, n: i64) -> bool needs { std.sys.Process } fails { GitError, std.sys.IoError, EvalError } {
+    let oids = lines(g, ["rev-list", "--first-parent", "--max-count=${n}", start.clone()])?
+    if oids.len() < n.to_u64() { return false }
+    let cs = batch_commits(g, oids.view_of())?
+    for c in cs {
+        if !c.signed { return false }
+    }
+    true
+}
+
+// ---- normalize ----
+
+/// normalize turns a set of ref updates into a Delta: the ref kind against the
+/// fresh remote state, the cumulative diff (files + added lines) and the new
+/// commits, plus the META-UNSIGNED lookback read. The agent's old-oid is never
+/// trusted — old is read from `remote` (REQ-PG-045).
+pub fn normalize(g: Git, updates: [Update], remote: Map<str, str>, now: i64, lookback: i64) -> Delta needs { std.sys.Process } fails { GitError, std.sys.IoError, EvalError } {
+    let d = Delta { remote: remote.clone(), now: now }
+    let roids = remote_oids(remote)
+    let seen = Set.new()
+    for u in updates {
+        let old = match remote.lookup(u.ref_name.clone()) {
+            .Some(o) => o
+            .None => ZeroOID.clone()
+        }
+        let is_tag = u.ref_name.starts_with("refs/tags/")
+        let kind = ref_kind(g, u.new_oid.clone(), old.clone(), is_tag)?
+        let rd = RefDelta { ref_name: u.ref_name.clone(), old_oid: old.clone(), new_oid: u.new_oid.clone(), kind: kind }
+        if kind == Kind.Delete || kind == Kind.Noop {
+            d.refs.push(rd)
+            continue
+        }
+        let new_commit = peel(g, u.new_oid.clone())?
+        rd.new_commit = new_commit.clone()
+        if !is_zero(old.clone()) {
+            rd.old_commit = peel(g, old.clone())?
+        }
+        // base of the cumulative diff: the old commit for a fast-forward, the
+        // merge base for a non-ff/tag-move, the empty tree for a create.
+        let base = if kind == Kind.FF {
+            rd.old_commit.clone()
+        } else if kind == Kind.NonFF || kind == Kind.TagMove {
+            merge_base(g, rd.old_commit.clone(), new_commit.clone())?
+        } else {
+            EmptyTree.clone()
+        }
+        rd.base = base.clone()
+        rd.files = diff_files(g, base.clone(), new_commit.clone())?
+        let added = added_lines(g, base.clone(), new_commit.clone())?
+        for i in 0..rd.files.len() {
+            rd.files[i].lines = match added.lookup(rd.files[i].path.clone()) {
+                .Some(v) => v
+                .None => []
+            }
+        }
+        // the new commits: everything reachable from the new tip that is not
+        // already on any remote head or tag.
+        let oids = split_lines(run_input(g, ["rev-list", "--stdin"], rev_input([new_commit.clone()], roids.view_of()))?)
+        rd.commits = batch_commits(g, oids.view_of())?
+        for c in rd.commits {
+            if !seen.contains(c.oid.clone()) {
+                seen.insert(c.oid.clone())
+                d.commits.push(c.clone())
+            }
+        }
+        // META-UNSIGNED lookback: first-parent history of the old tip.
+        if lookback > 0 && (kind == Kind.FF || kind == Kind.NonFF) && rd.commits.len() > 0 {
+            rd.lookback_read = true
+            rd.signed_history = signed_history(g, rd.old_commit.clone(), lookback)?
+        }
+        d.refs.push(rd)
+    }
+    d
+}

@@ -1,0 +1,182 @@
+namespace warden
+
+/// ZeroOID is the all-zero object name Git reports for the tip of a ref that
+/// does not exist yet (created) or no longer exists (deleted).
+pub const ZeroOID: str = "0000000000000000000000000000000000000000"
+
+/// is_zero reports whether oid is all '0' bytes — the SHA-1 or SHA-256 zero
+/// object that marks a created or deleted ref. The empty string is not zero.
+pub fn is_zero(oid: str) -> bool {
+    if oid == "" { return false }
+    for b in std.bytes.of_str(oid) {
+        if b != 48 { return false }
+    }
+    true
+}
+
+/// split_lines splits s into its non-empty lines. A trailing CR is trimmed
+/// from each line, so CRLF input ("\r\n") yields the same result as LF input,
+/// and blank lines are dropped.
+pub fn split_lines(s: str) -> Vec<str> {
+    let out = Vec.new()
+    for l in s.split("\n") {
+        let t = if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }
+        if t != "" { out.push(t) }
+    }
+    out
+}
+
+/// GitError is a git command that failed: the invocation as a single string,
+/// the child's stderr, and its exit code (-1 when it did not exit with a code).
+pub struct GitError {
+    pub args: str = ""
+    pub stderr: str = ""
+    pub exit_code: i64 = -1
+}
+
+/// exit_code reads the numeric code out of a process exit, or -1 for a
+/// signal/non-code exit.
+fn exit_code(e: std.sys.Exit) -> i64 {
+    match e {
+        std.sys.Exit.Code { code } => code.to_i64()
+        _ => -1
+    }
+}
+
+/// Git is one repository's git runner: the working directory, the git binary
+/// (empty means "git" looked up on PATH) and a per-command timeout in
+/// nanoseconds (0 means none).
+pub struct Git {
+    pub dir: str = ""
+    pub bin: str = ""
+    pub timeout_ns: u64 = 0
+}
+
+/// build_command turns a Git runner and its args into a std.sys.Command.
+fn build_command(g: Git, args: [str]) -> std.sys.Command {
+    let bin = if g.bin == "" { "git".clone() } else { g.bin.clone() }
+    let c = std.sys.command(bin)
+    for a in args { std.sys.arg(mut c, a) }
+    if g.dir != "" { std.sys.in_dir(mut c, g.dir.clone()) }
+    if g.timeout_ns > 0 { std.sys.timeout(mut c, g.timeout_ns) }
+    c
+}
+
+/// run runs git in g's directory and returns stdout. A zero exit returns the
+/// output; a non-zero exit becomes a GitError carrying the exit code.
+pub fn run(g: Git, args: [str]) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = try {
+        std.sys.Process.run(build_command(g, args))?
+    } catch {
+        std.sys.Nonzero { output } => fail GitError {
+            args: std.text.join(args.to_vec(), " "),
+            stderr: output.stderr,
+            exit_code: exit_code(output.status)
+        }
+        _ => ?
+    }
+    out.stdout
+}
+
+/// line runs git and returns the first line of stdout, trimmed.
+pub fn line(g: Git, args: [str]) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = run(g, args)?
+    match out.split("\n").get_view(0) {
+        .Some(s) => s.trim()
+        .None => ""
+    }
+}
+
+/// lines runs git and returns the non-empty lines of stdout.
+pub fn lines(g: Git, args: [str]) -> Vec<str> needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    split_lines(run(g, args)?)
+}
+
+/// run_input runs git with stdin piped from the given string and returns
+/// stdout. If writing stdin to the child fails, the child is aborted and the
+/// write error is returned (fail closed).
+pub fn run_input(g: Git, args: [str], stdin: str) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let child = std.sys.spawn_stdin(build_command(g, args))?
+    let payload = std.bytes.of_str(stdin)
+    let werr: Option<std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut child, payload.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    std.sys.PipeChild.close_stdin(mut child)
+    match werr {
+        .Some(e) => {
+            std.sys.PipeChild.abort(move child)
+            fail e
+        }
+        .None => {}
+    }
+    let out = std.sys.PipeChild.close(move child)?
+    match out.status {
+        std.sys.Exit.Code { code } if code != 0 => fail GitError {
+            args: std.text.join(args.to_vec(), " "),
+            stderr: out.stderr,
+            exit_code: code.to_i64()
+        }
+        _ => out.stdout
+    }
+}
+
+/// parse_git_version parses "git version 2.47.3" into its (major, minor),
+/// ignoring anything after the minor (a patch or vendor suffix). Returns
+/// .None when the prefix is missing or the numbers do not parse (REQ-BG-007).
+pub fn parse_git_version(s: str) -> Option<(i64, i64)> {
+    let prefix = "git version "
+    if !s.starts_with(prefix) { return .None }
+    let rest = s[prefix.len()..]
+    let major = leading_digits(rest)
+    if major == 0 || major == rest.len() { return .None }
+    if rest.byte(major) != 46 { return .None }
+    let after = rest[major + 1..]
+    let minor = leading_digits(after)
+    if minor == 0 { return .None }
+    let maj = match parse_i64(rest[0..major].clone()) {
+        .Some(n) => n
+        .None => return .None
+    }
+    let min = match parse_i64(after[0..minor].clone()) {
+        .Some(n) => n
+        .None => return .None
+    }
+    .Some((maj, min))
+}
+
+/// leading_digits counts the leading ASCII digit bytes of s.
+fn leading_digits(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) >= 48 && s.byte(n) <= 57 { n = n + 1 }
+    n
+}
+
+/// parse_i64 parses s as an i64, or .None when it is not a plain integer.
+fn parse_i64(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}
+
+/// check_git_version is the git half of both guards' preflight: git must be
+/// runnable on PATH (REQ-BG-005), report 2.42 or newer (REQ-BG-006), and its
+/// output must parse as `git version <major>.<minor>…` (REQ-BG-007). Returns
+/// the (major, minor) it parsed.
+pub fn check_git_version() -> (i64, i64) needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = run(Git {}, ["version"])?
+    let (maj, min) = match parse_git_version(out.trim()) {
+        .Some(v) => v
+        .None => fail GitError {
+            args: "git version",
+            stderr: "unexpected output: \"${out.trim()}\"",
+            exit_code: -1
+        }
+    }
+    if maj < 2 || (maj == 2 && min < 42) {
+        fail GitError {
+            args: "git version",
+            stderr: "git ${maj}.${min} is too old: Git Warden needs 2.42 or newer",
+            exit_code: -1
+        }
+    }
+    (maj, min)
+}

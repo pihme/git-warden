@@ -1,0 +1,150 @@
+namespace warden
+
+/// BackupResult is the counted outcome of one repo's everref run (REQ-BG-080).
+pub struct BackupResult {
+    pub new: i64 = 0
+    pub rewritten: i64 = 0
+    pub deleted: i64 = 0
+    pub retagged: i64 = 0
+    pub regressed: i64 = 0
+}
+
+/// count_event counts the event on one line of everref run's output. Order
+/// matters: "[new lineage]" is checked before "[new]", so a rewritten branch
+/// counts as rewritten, not new (REQ-BG-080). "[deleted; already recorded]" and
+/// "[fast-forward]" are not counted.
+pub fn count_event(mut res: BackupResult, line: str) -> () {
+    if line.contains("[new lineage]") {
+        res.rewritten = res.rewritten + 1
+    } else if line.contains("[new]") {
+        res.new = res.new + 1
+    } else if line.contains("[re-tagged]") {
+        res.retagged = res.retagged + 1
+    } else if line.contains("[regressed]") {
+        res.regressed = res.regressed + 1
+    } else if line.contains("[deleted]") {
+        res.deleted = res.deleted + 1
+    }
+}
+
+/// want_branches returns the remote's branch names (without refs/heads/) that
+/// are not excluded, sorted, plus the count of excluded ones. Only refs/heads/*
+/// count as branches; tags and other refs are untouched here (REQ-BG-044, 052).
+pub fn want_branches(refs: Map<str, str>, repo: Repo) -> (Vec<str>, i64) {
+    let want = Vec.new()
+    let n_excluded: i64 = 0
+    for (ref_name, _) in refs.entries() {
+        if !ref_name.starts_with("refs/heads/") { continue }
+        let b = ref_name[11..].clone()
+        if excluded(repo, b.clone()) {
+            n_excluded = n_excluded + 1
+            continue
+        }
+        want.push(b)
+    }
+    want.sort_by { (a, b) -> Ordering => a.cmp(b) }
+    (want, n_excluded)
+}
+
+fn trim_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..].clone() } else { s.clone() }
+}
+
+fn trim_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) { s[0..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+/// parse_protected extracts the branch names from `git config --get-regexp
+/// '^everref\.remotes/origin/.*\.remote$'` output: each line's key is
+/// `everref.remotes/origin/<branch>.remote`; the prefix and suffix are stripped.
+pub fn parse_protected(lines: [str]) -> Map<str, bool> {
+    let out = Map.new<str, bool>()
+    for l in lines {
+        let key = cut_once(l, " ").0
+        let b = trim_suffix(trim_prefix(key.clone(), "everref.remotes/origin/"), ".remote")
+        if b != "" && b != key { out.insert(b, true) }
+    }
+    out
+}
+
+/// parse_version takes "everref version v1.0.0" and returns "v1.0.0".
+fn parse_version(out: str) -> str {
+    let line = cut_once(out.trim(), "\n").0
+    let f = fields(line)
+    if f.len() < 3 || f[1] != "version" { return "" }
+    f[f.len() - 1].clone()
+}
+
+/// find_everref runs <bin> --version and checks its major version against
+/// want (everref.version; empty means 1.0.0, REQ-BG-013). Only the major
+/// version is compared (REQ-BG-012). A source build ("dev") is refused unless
+/// want is exactly "dev" (REQ-BG-112). Returns (bin, reported version).
+pub fn find_everref(bin: str, want: str) -> (str, str) needs { std.sys.Process } fails { EvalError, std.sys.IoError } {
+    let (stdout, stderr, code) = run_program(bin, ["--version"], "")?
+    let out = stdout
+    out.push(stderr)
+    // REQ-BG-116: more than 1 MiB of --version output fails the preflight.
+    if out.len() > 1048576 {
+        fail EvalError { message: "${bin} --version: output exceeds 1 MiB" }
+    }
+    if code != 0 {
+        fail EvalError { message: "${bin} --version: exit ${code}: ${out.trim()}" }
+    }
+    let version = parse_version(out)
+    if version == "" {
+        fail EvalError { message: "${bin} --version: unexpected output \"${out.trim()}\"" }
+    }
+    let w = if want == "" { "1.0.0".clone() } else { want.clone() }
+    if w == "dev" {
+        if version == "dev" { return (bin.clone(), version) }
+        fail EvalError { message: "${bin} is version ${version}, but everref.version requires a source build (dev)" }
+    }
+    if version == "dev" {
+        fail EvalError { message: "${bin} is a source build (version dev), so its major version can't be checked against everref.version ${w}; install a release or set everref.version: dev" }
+    }
+    let got = match major_version(version.clone()) {
+        .Some(n) => n
+        .None => fail EvalError { message: "${bin} --version: can't read a major version from \"${version}\"" }
+    }
+    let need = match major_version(w.clone()) {
+        .Some(n) => n
+        .None => fail EvalError { message: "everref.version \"${w}\" has no major version" }
+    }
+    if got != need {
+        fail EvalError { message: "${bin} is version ${version}, but everref.version ${w} requires major version ${need}" }
+    }
+    (bin.clone(), version)
+}
+
+/// run_backup protects the given branches with git-everref add (chunked at 100,
+/// REQ-BG-046) and then runs git-everref run --all, counting the events while
+/// reading the output (REQ-BG-070, 080, 115). It returns the run's stdout,
+/// stderr, exit code and the event counts. The simple form keeps one add call
+/// per chunk and does not retry failed adds (that stays the caller's job).
+pub fn run_backup(g: Git, ev_bin: str, bridge: str, branches: [str]) -> (str, str, i64, BackupResult) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = g
+    let i: u64 = 0
+    while i < branches.len() {
+        let end = if i + 100 < branches.len() { i + 100 } else { branches.len() }
+        let args = Vec.new()
+        args.push("-q")
+        args.push("-C")
+        args.push(bridge.clone())
+        args.push("add")
+        let j = i
+        while j < end {
+            args.push("origin/${branches[j]}")
+            j = j + 1
+        }
+        args.push("--remote")
+        args.push("backup")
+        let _ = run_program(ev_bin, args.view_of(), "")?
+        i = end
+    }
+    let res = BackupResult {}
+    let (stdout, stderr, code) = run_program(ev_bin, ["-q", "-C", bridge.clone(), "run", "--all"], "")?
+    for l in stdout.split("\n") {
+        count_event(mut res, l)
+    }
+    (stdout, stderr, code, res)
+}

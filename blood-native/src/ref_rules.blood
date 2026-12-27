@@ -1,0 +1,116 @@
+namespace warden
+
+/// paths lists the path names a path rule checks for one file change: a rename
+/// is checked under both the old and the new name (REQ-PG-014), any other
+/// change under its single path.
+fn paths(fc: FileChange) -> Vec<str> {
+    let out = Vec.new()
+    if fc.old_path != "" && fc.old_path != fc.path {
+        out.push(fc.old_path.clone())
+    }
+    out.push(fc.path.clone())
+    out
+}
+
+/// ref_rules evaluates the ref rules: REF-COUNT (no subject) and, per ref,
+/// REF-NAMESPACE plus the event rules REF-DELETE / REF-NON-FF / REF-TAG-MOVE /
+/// REF-TAG-NEW.
+pub fn ref_rules(cfg: Config, d: Delta) -> Vec<Finding> {
+    let findings = Vec.new()
+    // REF-COUNT has no subject, so allow/deny do not apply (REQ-PG-043).
+    let rc = rule(cfg, "REF-COUNT")
+    if rc.enabled {
+        let n = d.refs.len()
+        if n > rc.max_refs.to_u64() {
+            findings.push(Finding { rule: "REF-COUNT", color: rc.color, message: "${n} refs in one push (limit ${rc.max_refs})" })
+        }
+    }
+    for rd in d.refs {
+        let ref_name = rd.ref_name.clone()
+        let ns = !ref_name.starts_with("refs/heads/") && !ref_name.starts_with("refs/tags/")
+        // REF-NAMESPACE is subject-scanned: it fires on deny alone (REQ-PG-041).
+        let rns = rule(cfg, "REF-NAMESPACE")
+        if fires(rns, ref_name, ns) {
+            let msg = if ns { "ref outside refs/heads/* and refs/tags/*" } else { "pushes to this ref are reserved for a human" }
+            findings.push(Finding { rule: "REF-NAMESPACE", color: rns.color, ref_name: ref_name.clone(), message: msg })
+        }
+        match rd.kind {
+            Kind.Delete => {
+                let r = rule(cfg, "REF-DELETE")
+                if fires(r, ref_name, true) {
+                    findings.push(Finding { rule: "REF-DELETE", color: r.color, ref_name: ref_name.clone(), message: "ref is deleted" })
+                }
+            }
+            Kind.NonFF => {
+                let r = rule(cfg, "REF-NON-FF")
+                if fires(r, ref_name, true) {
+                    findings.push(Finding { rule: "REF-NON-FF", color: r.color, ref_name: ref_name.clone(), message: "history is rewritten (not a fast-forward of the remote)" })
+                }
+            }
+            Kind.TagMove => {
+                let r = rule(cfg, "REF-TAG-MOVE")
+                if fires(r, ref_name, true) {
+                    findings.push(Finding { rule: "REF-TAG-MOVE", color: r.color, ref_name: ref_name.clone(), message: "existing tag is moved" })
+                }
+            }
+            Kind.Create => if ref_name.starts_with("refs/tags/") {
+                let r = rule(cfg, "REF-TAG-NEW")
+                if fires(r, ref_name, true) {
+                    findings.push(Finding { rule: "REF-TAG-NEW", color: r.color, ref_name: ref_name.clone(), message: "new tags can trigger releases; leave tagging to a human" })
+                }
+            },
+            _ => {}
+        }
+    }
+    findings
+}
+
+/// path_rules evaluates PATH-RED and PATH-YELLOW over each changed path of each
+/// file. Both rules are checked independently; PATH-RED (red) dominates the
+/// verdict over PATH-YELLOW (REQ-PG-015).
+pub fn path_rules(cfg: Config, d: Delta) -> Vec<Finding> {
+    let findings = Vec.new()
+    let pred = rule(cfg, "PATH-RED")
+    let py = rule(cfg, "PATH-YELLOW")
+    for rd in d.refs {
+        for fc in rd.files {
+            for p in paths(fc) {
+                if fires(pred, p, matches(pred, p)) {
+                    findings.push(Finding { rule: "PATH-RED", color: pred.color, ref_name: rd.ref_name.clone(), path: p.clone(), message: "this path is reserved for a human" })
+                }
+                if fires(py, p, matches(py, p)) {
+                    findings.push(Finding { rule: "PATH-YELLOW", color: py.color, ref_name: rd.ref_name.clone(), path: p.clone(), message: "dependency, build, hook or Git metadata file; leave the change out and note it in the PR" })
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// mode_rules evaluates MODE-EXEC, MODE-SYMLINK and MODE-SUBMODULE over each
+/// changed file that is not deleted.
+pub fn mode_rules(cfg: Config, d: Delta) -> Vec<Finding> {
+    let findings = Vec.new()
+    for rd in d.refs {
+        for fc in rd.files {
+            if fc.status == "D" { continue }
+            if fc.new_mode == "100755" && fc.old_mode != "100755" {
+                let r = rule(cfg, "MODE-EXEC")
+                if fires(r, fc.path, true) {
+                    findings.push(Finding { rule: "MODE-EXEC", color: r.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file becomes executable (mode 100755); commit it as 100644" })
+                }
+            } else if fc.new_mode == "120000" {
+                let r = rule(cfg, "MODE-SYMLINK")
+                if fires(r, fc.path, true) {
+                    findings.push(Finding { rule: "MODE-SYMLINK", color: r.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "symlink added or changed" })
+                }
+            } else if fc.new_mode == "160000" {
+                let r = rule(cfg, "MODE-SUBMODULE")
+                if fires(r, fc.path, true) {
+                    findings.push(Finding { rule: "MODE-SUBMODULE", color: r.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "submodule (gitlink) added or changed" })
+                }
+            }
+        }
+    }
+    findings
+}

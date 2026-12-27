@@ -1,0 +1,167 @@
+namespace warden
+
+/// Defaults is defaults.yaml of a Backup Guard configuration directory
+/// (REQ-BG-016). timeout is whole seconds (the built-in default is 30m).
+pub struct Defaults {
+    pub everref: str = "git-everref"
+    pub everref_version: str = "1.0.0"
+    pub notify_command: Vec<str> = []
+    pub state_dir: str = ""
+    pub timeout: i64 = 1800
+}
+
+/// Repo is repos/<name>/backup.yaml (REQ-BG-025).
+pub struct Repo {
+    pub name: str = ""
+    pub remote: str = ""
+    pub credential: str = ""
+    pub credential_username: str = ""
+    pub known_hosts: str = ""
+    pub exclude_branches: Vec<regex.Matcher> = []
+}
+
+/// valid_version reports whether v is a release version of the form
+/// [v]MAJOR[.MINOR[.PATCH]] (REQ-BG-113). "dev" is not a version here.
+pub fn valid_version(v: str) -> bool {
+    try { compile_or("^v?[0-9]+(\\.[0-9]+){0,2}$")?.matches(v) } catch { _ => false }
+}
+
+/// major_version returns the major component of "v1.2.3", "1.2.3" or "3".
+/// "dev" and anything without a leading number yield .None (REQ-BG-012).
+pub fn major_version(v: str) -> Option<i64> {
+    let s = if v.starts_with("v") { v[1..].clone() } else { v.clone() }
+    let i: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) { i = i + 1 }
+    if i == 0 { return .None }
+    try { .Some(std.num.parse_i64(s[0..i].clone())?) } catch { _ => .None }
+}
+
+/// excluded reports whether branch (without refs/heads/) is excluded by any
+/// whole-input pattern (REQ-BG-035).
+pub fn excluded(r: Repo, branch: str) -> bool {
+    for m in r.exclude_branches {
+        if m.matches(branch) { return true }
+    }
+    false
+}
+
+/// reject_unknown_keys fails when any key of the map at `id` is not in
+/// `allowed` (REQ-BG-017, REQ-BG-025).
+fn reject_unknown_keys(doc: yaml.Doc, id: yaml.NodeId, allowed: [str], where: str) -> () fails { ConfigError } {
+    let np = doc.pair_count(id)
+    let i: u64 = 0
+    while i < np {
+        match doc.at(id, i * 2) {
+            .Some(kn) => match doc.as_str(kn) {
+                .Some(k) => {
+                    let ok = false
+                    for a in allowed { if k == a { ok = true } }
+                    if !ok { fail ConfigError { message: "${where}: unknown key \"${k}\"" } }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+    ()
+}
+
+/// parse_backup_defaults reads a defaults.yaml document into Defaults,
+/// applying the built-in defaults and the rules of REQ-BG-016, 017, 019, 020,
+/// 021, 022, 111, 113 and 114.
+pub fn parse_backup_defaults(data: str) -> Defaults fails { ConfigError } {
+    let doc = try { yaml.parse(data)? }
+        catch { yaml.Error { msg: m, .. } => fail ConfigError { message: "defaults.yaml: ${m}" } }
+    let root = match doc.root_id() {
+        .Some(r) => r
+        .None => fail ConfigError { message: "defaults.yaml: empty document" }
+    }
+    reject_unknown_keys(doc, root, ["everref", "notify", "state_dir", "timeout"], "defaults.yaml")?
+    let d = Defaults {}
+    match doc.get(root, "everref") {
+        .Some(e) => {
+            reject_unknown_keys(doc, e, ["path", "version"], "defaults.yaml: everref")?
+            d.everref = match opt_str(doc, e, "path") {
+                .Some(p) => {
+                    if p == "" { fail ConfigError { message: "defaults.yaml: everref.path is empty" } }
+                    p
+                }
+                .None => "git-everref"
+            }
+            d.everref_version = match opt_str(doc, e, "version") {
+                .Some(v) => {
+                    if v == "" { fail ConfigError { message: "defaults.yaml: everref.version is empty" } }
+                    if v != "dev" && !valid_version(v.clone()) {
+                        fail ConfigError { message: "defaults.yaml: everref.version \"${v}\" is neither a version like 1.0.0 nor \"dev\"" }
+                    }
+                    v
+                }
+                .None => "1.0.0"
+            }
+        }
+        .None => {}
+    }
+    match doc.get(root, "notify") {
+        .Some(n) => {
+            reject_unknown_keys(doc, n, ["command"], "defaults.yaml: notify")?
+            d.notify_command = str_list(doc, n, "command")
+            if d.notify_command.len() > 0 && d.notify_command[0] == "" {
+                fail ConfigError { message: "defaults.yaml: notify.command has an empty program" }
+            }
+        }
+        .None => {}
+    }
+    d.state_dir = match opt_str(doc, root, "state_dir") {
+        .Some(s) => {
+            if s == "" { fail ConfigError { message: "defaults.yaml: state_dir is empty" } }
+            s
+        }
+        .None => "state"
+    }
+    d.timeout = match opt_str(doc, root, "timeout") {
+        .Some(t) => {
+            let secs = parse_duration_seconds(t)?
+            if secs < 60 || secs > 86400 {
+                fail ConfigError { message: "defaults.yaml: timeout ${t} is out of range 1m to 24h" }
+            }
+            secs
+        }
+        .None => 1800
+    }
+    d
+}
+
+/// parse_backup_repo reads repos/<name>/backup.yaml into a Repo, validating the
+/// remote, its credential rules and the exclude patterns (REQ-BG-025..036).
+pub fn parse_backup_repo(name: str, data: str) -> Repo fails { ConfigError } {
+    let doc = try { yaml.parse(data)? }
+        catch { yaml.Error { msg: m, .. } => fail ConfigError { message: "repos/${name}/backup.yaml: ${m}" } }
+    let root = match doc.root_id() {
+        .Some(r) => r
+        .None => fail ConfigError { message: "repos/${name}/backup.yaml: empty document" }
+    }
+    reject_unknown_keys(doc, root, ["remote", "credential", "credential_username", "known_hosts", "exclude_branches"], "repos/${name}/backup.yaml")?
+    let remote = opt_str(doc, root, "remote") ?? ""
+    if remote == "" { fail ConfigError { message: "repos/${name}/backup.yaml: remote is required" } }
+    let credential = opt_str(doc, root, "credential") ?? ""
+    let credential_username = opt_str(doc, root, "credential_username") ?? ""
+    let known_hosts = opt_str(doc, root, "known_hosts") ?? ""
+    check_remote(remote, credential, credential_username, known_hosts)?
+    let r = Repo {
+        name: name.clone(),
+        remote: remote,
+        credential: credential,
+        credential_username: credential_username,
+        known_hosts: known_hosts,
+    }
+    for p in str_list(doc, root, "exclude_branches") {
+        let m = try {
+            compile_pattern(p)?
+        } catch {
+            regex.Refused { .. } => fail ConfigError { message: "repos/${name}/backup.yaml: exclude_branches: \"${p}\" is not a valid regular expression" }
+        }
+        r.exclude_branches.push(m)
+    }
+    r
+}

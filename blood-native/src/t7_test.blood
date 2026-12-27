@@ -1,0 +1,81 @@
+namespace warden
+
+test "is_full_oid checks 40/64 hex" {
+    assert is_full_oid("0123456789abcdef0123456789abcdef01234567")
+    assert is_full_oid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !is_full_oid("abc")
+    assert !is_full_oid("")
+    assert !is_full_oid("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}
+
+test "log_opts joins includes and excludes" {
+    assert log_opts(["a"], []) == "a"
+    assert log_opts(["a", "b"], ["c"]) == "a b --not c"
+}
+
+test "parse_leaks reads a gitleaks report" {
+    let leaks = parse_leaks("[{\"RuleID\":\"generic-api-key\",\"File\":\"leak.txt\",\"StartLine\":1,\"Commit\":\"c1122a9488b4805154dd74af27ac9bb1b3937569\",\"Extra\":true}]")?
+    assert leaks.len() == 1
+    assert leaks[0].RuleID == "generic-api-key"
+    assert leaks[0].File == "leak.txt"
+    assert leaks[0].StartLine == 1
+    assert leaks[0].Commit == "c1122a9488b4805154dd74af27ac9bb1b3937569"
+}
+
+test "secret_findings maps a leak to a red CONTENT-SECRET finding" {
+    let oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let d = Delta {
+        refs: [RefDelta { ref_name: "refs/heads/main", commits: [Commit { oid: oid.clone() }] }],
+    }
+    let leaks = Vec.new()
+    leaks.push(Leak { RuleID: "generic-api-key", File: "leak.txt", StartLine: 1, Commit: oid.clone() })
+    let findings = secret_findings(d, leaks.view_of())?
+    assert findings.len() == 1
+    assert findings[0].rule == "CONTENT-SECRET"
+    assert findings[0].color == Color.Red
+    assert findings[0].ref_name == "refs/heads/main"
+    assert findings[0].path == "leak.txt"
+    assert findings[0].line == 1
+    assert findings[0].commit == oid
+    assert findings[0].message == "secret scanner hit (generic-api-key)"
+}
+
+test "secret_findings fails closed on a leak without a full commit id" {
+    let d = Delta {}
+    let leaks = Vec.new()
+    leaks.push(Leak { RuleID: "x", File: "f", StartLine: 1, Commit: "short" })
+    let refused = try {
+        secret_findings(d, leaks.view_of())?
+        false
+    } catch { EvalError { .. } => true }
+    assert refused
+}
+
+test "secret_scan detects a committed secret end to end" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("secret")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        // A synthetic high-entropy string, not a real credential, so gitleaks's
+        // generic-api-key rule finds it (and GitHub push protection never sees
+        // a branded key).
+        std.sys.write_text("${dir}/leak.txt", "api_key = \"j8K2mN4pQ6rS8tU1vW3xY5zA7bC9dE0f\"\n")?
+        run(g, ["add", "leak.txt"])?
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "add api key"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let report = "${dir}/report.json"
+        let leaks = secret_scan("gitleaks", dir.clone(), log_opts([oid.clone()], []), report)?
+        assert leaks.len() >= 1
+        assert leaks[0].RuleID == "generic-api-key"
+        let d = Delta {
+            refs: [RefDelta { ref_name: "refs/heads/main", commits: [Commit { oid: oid.clone() }] }],
+        }
+        let findings = secret_findings(d, leaks.view_of())?
+        assert findings.len() >= 1
+        assert findings[0].rule == "CONTENT-SECRET"
+        assert findings[0].path == "leak.txt"
+        assert findings[0].commit == oid
+    }
+}

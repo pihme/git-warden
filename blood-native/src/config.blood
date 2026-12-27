@@ -1,0 +1,684 @@
+namespace warden
+
+// ConfigError is an error from config loading, remote checks or duration
+// parsing. It carries a message, the way the Go code uses fmt.Errorf.
+pub struct ConfigError {
+    pub message: str = ""
+}
+
+// ---- the config model ----
+
+// Config is the merged configuration the decision core reads. load_merged
+// builds it from three layers (built-in defaults, the wall's defaults.yaml,
+// the repo's warden.yaml).
+pub struct Config {
+    pub pages_branch: str = ""
+    pub rules: Map<str, Rule> = Map.new()
+}
+
+// rule returns the rule with the given ID, or a disabled rule for an unknown
+// ID, so an unconfigured rule can never fire.
+pub fn rule(cfg: Config, id: str) -> Rule {
+    match cfg.rules.lookup(id) {
+        .Some(r) => r
+        .None => Rule { id: id.clone(), enabled: false }
+    }
+}
+
+// ---- duration parsing ----
+
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn is_letter(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) }
+
+// digits parses the ASCII digit run s[from..to) into an i64.
+fn digits(s: str, from: u64, to: u64) -> i64 {
+    let n: i64 = 0
+    let i = from
+    while i < to {
+        n = n * 10 + (s.byte(i).to_i64() - 48)
+        i = i + 1
+    }
+    n
+}
+
+// pow10 returns 10 raised to d (0 <= d <= 9).
+fn pow10(d: u64) -> i64 {
+    let p: i64 = 1
+    let i: u64 = 0
+    while i < d {
+        p = p * 10
+        i = i + 1
+    }
+    p
+}
+
+// parse_duration_seconds parses a Go time.Duration string ("60s", "24h",
+// "10m", "1h30m", "300ms") into whole seconds. Units are ns, us, ms, s, m, h;
+// an optional fractional part is read for sub-second precision.
+pub fn parse_duration_seconds(s: str) -> i64 fails { ConfigError } {
+    let n = s.len()
+    let neg = n > 0 && s.byte(0) == 45
+    let idx: u64 = if neg { 1 } else { 0 }
+    if idx == n { fail ConfigError { message: "invalid duration \"${s}\"" } }
+    let total: i64 = 0
+    while idx < n {
+        // integer part
+        let start = idx
+        while idx < n && is_digit(s.byte(idx)) { idx = idx + 1 }
+        if idx == start { fail ConfigError { message: "invalid duration \"${s}\": missing number" } }
+        let whole = digits(s, start, idx)
+        // optional fraction
+        let frac: i64 = 0
+        let scale: i64 = 1
+        if idx < n && s.byte(idx) == 46 {
+            idx = idx + 1
+            let fs = idx
+            while idx < n && is_digit(s.byte(idx)) { idx = idx + 1 }
+            if idx == fs { fail ConfigError { message: "invalid duration \"${s}\": fraction with no digits" } }
+            let nd = if idx - fs > 9 { 9 } else { idx - fs }
+            frac = digits(s, fs, fs + nd)
+            scale = pow10(nd)
+        }
+        // unit
+        let us = idx
+        while idx < n && is_letter(s.byte(idx)) { idx = idx + 1 }
+        if idx == us { fail ConfigError { message: "invalid duration \"${s}\": missing unit" } }
+        let unit = s[us..idx].clone()
+        let mult: i64 = match unit {
+            "ns" => 1
+            "us" => 1_000
+            "ms" => 1_000_000
+            "s" => 1_000_000_000
+            "m" => 60_000_000_000
+            "h" => 3_600_000_000_000
+            _ => fail ConfigError { message: "invalid duration \"${s}\": unknown unit \"${unit}\"" }
+        }
+        total = total + whole * mult + frac * mult / scale
+    }
+    let secs = if neg { -total } else { total }
+    secs / 1_000_000_000
+}
+
+// ---- remote classification ----
+
+// RemoteKind classifies a remote by how the guard authenticates to it.
+@derive(Copy, Eq, Show)
+pub enum RemoteKind {
+    Local
+    Ssh
+    Https
+}
+
+// compile_or compiles a pattern for whole-input matching, or fails with a
+// ConfigError (the fixed internal patterns always compile).
+fn compile_or(pat: str) -> regex.Matcher fails { ConfigError } {
+    try { regex.Matcher.compile(pat, regex.CompileOptions {})? }
+    catch { regex.Refused { .. } => fail ConfigError { message: "internal: pattern refused: ${pat}" } }
+}
+
+// remote_kind classifies a remote by how the guard authenticates to it.
+pub fn remote_kind(remote: str) -> RemoteKind fails { ConfigError } {
+    if remote.starts_with("file://") || remote.starts_with("/") || remote.starts_with("./") || remote.starts_with("../") {
+        return RemoteKind.Local
+    }
+    if remote.starts_with("ssh://") || remote.starts_with("git+ssh://") || remote.starts_with("ssh+git://") {
+        return RemoteKind.Ssh
+    }
+    if remote.starts_with("https://") || remote.starts_with("http://") {
+        return RemoteKind.Https
+    }
+    if remote.contains("://") {
+        fail ConfigError { message: "unsupported remote URL scheme: ${remote}" }
+    }
+    let scp = compile_or("^(?:[^@/]+@)?[^/:]+:")?
+    if regex.is_match(scp, remote) {
+        return RemoteKind.Ssh
+    }
+    RemoteKind.Local
+}
+
+fn valid_user_matches(user: str) -> bool fails { ConfigError } {
+    compile_or("^[A-Za-z0-9._+@-]{1,128}$")?.matches(user)
+}
+
+// check_remote applies the credential rules a repo's remote must satisfy.
+pub fn check_remote(remote: str, credential: str, credential_user: str, known_hosts: str) -> () fails { ConfigError } {
+    let kind = remote_kind(remote)?
+    if kind == RemoteKind.Local && !remote.starts_with("/") && !remote.starts_with("file://") {
+        fail ConfigError { message: "a local remote must be an absolute path or a file:// URL, not ${remote}" }
+    }
+    if kind == RemoteKind.Ssh && credential == "" {
+        fail ConfigError { message: "remote ${remote} needs a credential (an SSH private key file)" }
+    }
+    if kind == RemoteKind.Https && credential == "" {
+        fail ConfigError { message: "remote ${remote} needs a credential (a token file)" }
+    }
+    if kind == RemoteKind.Local && credential != "" {
+        fail ConfigError { message: "a local remote takes no credential" }
+    }
+    if credential_user != "" && kind != RemoteKind.Https {
+        fail ConfigError { message: "credential_username only applies to https:// and http:// remotes" }
+    }
+    if known_hosts != "" && kind != RemoteKind.Ssh {
+        fail ConfigError { message: "known_hosts only applies to SSH remotes" }
+    }
+    if credential_user != "" && !valid_user_matches(credential_user)? {
+        fail ConfigError { message: "credential_username \"${credential_user}\": only letters, digits and . _ + @ - are allowed" }
+    }
+    ()
+}
+
+// ---- YAML layers ----
+
+// YamlVal is a raw limit value: an integer count or a duration string.
+enum YamlVal {
+    Int(i64)
+    Str(str)
+}
+
+// LayerRule is one rule as it appears in a YAML layer.
+struct LayerRule {
+    enabled: Option<bool> = .None
+    color: str = ""
+    match_pats: Vec<str> = []
+    allow: Vec<str> = []
+    deny: Vec<str> = []
+    match_remove: Vec<str> = []
+    allow_remove: Vec<str> = []
+    deny_remove: Vec<str> = []
+    limits: Map<str, YamlVal> = Map.new()
+}
+
+// Layer is the YAML shape of one config layer (built-in, wall or repo).
+struct Layer {
+    agent_name: Option<str> = .None
+    pages_branch: Option<str> = .None
+    timeout: Option<str> = .None
+    remote: Option<str> = .None
+    credential: Option<str> = .None
+    credential_username: Option<str> = .None
+    known_hosts: Option<str> = .None
+    rules: Map<str, LayerRule> = Map.new()
+}
+
+// MRule is one rule with its merged (string) settings, before compile.
+struct MRule {
+    enabled: bool = true
+    color: str = ""
+    match_pats: Vec<str> = []
+    allow: Vec<str> = []
+    deny: Vec<str> = []
+    limits: Map<str, YamlVal> = Map.new()
+}
+
+// Merged is the intermediate merged configuration, before compile.
+struct Merged {
+    agent_name: str = ""
+    pages_branch: str = ""
+    timeout: str = ""
+    remote: str = ""
+    credential: str = ""
+    credential_user: str = ""
+    known_hosts: str = ""
+    rules: Map<str, MRule> = Map.new()
+}
+
+fn opt_str(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<str> {
+    match doc.get(id, key) {
+        .Some(v) => doc.as_str(v)
+        .None => .None
+    }
+}
+
+fn str_list(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<str> {
+    let out = Vec.new()
+    match doc.get(id, key) {
+        .Some(seq) => {
+            let n = doc.child_count(seq)
+            let i: u64 = 0
+            while i < n {
+                match doc.at(seq, i) {
+                    .Some(v) => match doc.as_str(v) {
+                        .Some(s) => out.push(move s)
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                i = i + 1
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+fn opt_bool(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<bool> {
+    match doc.get(id, key) {
+        .Some(v) => doc.as_bool(v)
+        .None => .None
+    }
+}
+
+// yaml_scalar reads an integer or string scalar from a node.
+fn yaml_scalar(doc: yaml.Doc, id: yaml.NodeId) -> Option<YamlVal> {
+    match doc.as_i64(id) {
+        .Some(n) => .Some(YamlVal.Int(n))
+        .None => match doc.as_str(id) {
+            .Some(s) => .Some(YamlVal.Str(s))
+            .None => .None
+        }
+    }
+}
+
+fn known_rule_key(k: str) -> bool {
+    k == "enabled" || k == "color" || k == "match" || k == "allow" || k == "deny" ||
+        k == "match_remove" || k == "allow_remove" || k == "deny_remove"
+}
+
+fn parse_raw_rule(doc: yaml.Doc, id: yaml.NodeId) -> LayerRule {
+    let rr = LayerRule {}
+    rr.enabled = opt_bool(doc, id, "enabled")
+    rr.color = match opt_str(doc, id, "color") { .Some(s) => s, .None => "" }
+    rr.match_pats = str_list(doc, id, "match")
+    rr.allow = str_list(doc, id, "allow")
+    rr.deny = str_list(doc, id, "deny")
+    rr.match_remove = str_list(doc, id, "match_remove")
+    rr.allow_remove = str_list(doc, id, "allow_remove")
+    rr.deny_remove = str_list(doc, id, "deny_remove")
+    // inline limits: any key not in the known set
+    let np = doc.pair_count(id)
+    let i: u64 = 0
+    while i < np {
+        match (doc.at(id, i * 2), doc.at(id, i * 2 + 1)) {
+            (.Some(kn), .Some(vn)) => match doc.as_str(kn) {
+                .Some(k) => if !known_rule_key(k) {
+                    match yaml_scalar(doc, vn) {
+                        .Some(val) => rr.limits.insert(k, val)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+    rr
+}
+
+// parse_layer parses one YAML config layer.
+fn parse_layer(name: str, data: str) -> Layer fails { ConfigError } {
+    let doc = try { yaml.parse(data)? }
+        catch { yaml.Error { msg: m, .. } => fail ConfigError { message: "${name}: ${m}" } }
+    let root = match doc.root_id() {
+        .Some(r) => r
+        .None => fail ConfigError { message: "${name}: empty document" }
+    }
+    let l = Layer {}
+    match doc.get(root, "agent") {
+        .Some(a) => { l.agent_name = opt_str(doc, a, "name") }
+        .None => {}
+    }
+    l.pages_branch = opt_str(doc, root, "pages_branch")
+    l.timeout = opt_str(doc, root, "timeout")
+    l.remote = opt_str(doc, root, "remote")
+    l.credential = opt_str(doc, root, "credential")
+    l.credential_username = opt_str(doc, root, "credential_username")
+    l.known_hosts = opt_str(doc, root, "known_hosts")
+    match doc.get(root, "rules") {
+        .Some(rn) => {
+            let np = doc.pair_count(rn)
+            let i: u64 = 0
+            while i < np {
+                match (doc.at(rn, i * 2), doc.at(rn, i * 2 + 1)) {
+                    (.Some(kn), .Some(vn)) => match doc.as_str(kn) {
+                        .Some(rule_id) => {
+                            let rr = parse_raw_rule(doc, vn)
+                            l.rules.insert(rule_id, rr)
+                        }
+                        .None => {}
+                    }
+                    _ => {}
+                }
+                i = i + 1
+            }
+        }
+        .None => {}
+    }
+    l
+}
+
+// ---- merge ----
+
+fn set_opt(cur: str, new: Option<str>) -> str {
+    match new { .Some(v) => v.clone(), .None => cur.clone() }
+}
+
+fn index_of(list: [str], s: str) -> i64 {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == s { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+fn remove_index(list: Vec<str>, idx: u64) -> Vec<str> {
+    let out = Vec.new()
+    let i: u64 = 0
+    for x in list {
+        if i != idx { out.push(x.clone()) }
+        i = i + 1
+    }
+    out
+}
+
+// remove_all removes the first occurrence of each entry in `remove`, refusing
+// when an entry is not present.
+fn remove_all(list: Vec<str>, remove: Vec<str>) -> Vec<str> fails { ConfigError } {
+    let out = Vec.new()
+    for x in list { out.push(x.clone()) }
+    for r in remove {
+        let idx = index_of(out.view_of(), r.clone())
+        if idx < 0 { fail ConfigError { message: "entry \"${r}\" not found" } }
+        out = remove_index(out, idx.to_u64())
+    }
+    out
+}
+
+fn merge_rule(move mr: MRule, move rr: LayerRule, id: str, name: str, builtin: bool) -> MRule fails { ConfigError } {
+    let out = mr
+    match rr.enabled { .Some(v) => out.enabled = v, .None => {} }
+    if rr.color != "" { out.color = rr.color.clone() }
+    out.match_pats = remove_all(out.match_pats, rr.match_remove.clone())?
+    out.allow = remove_all(out.allow, rr.allow_remove.clone())?
+    out.deny = remove_all(out.deny, rr.deny_remove.clone())?
+    for p in rr.match_pats { out.match_pats.push(p.clone()) }
+    for p in rr.allow { out.allow.push(p.clone()) }
+    for p in rr.deny { out.deny.push(p.clone()) }
+    for (k, v) in rr.limits.entries() {
+        if !out.limits.contains(k.clone()) && !builtin {
+            fail ConfigError { message: "${name}: rule ${id}: unknown key ${k}" }
+        }
+        out.limits.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+// apply_layer merges one raw layer into the merged config.
+fn apply_layer(mut m: Merged, name: str, move l: Layer, repo_layer: bool, builtin: bool) -> () fails { ConfigError } {
+    if !repo_layer && (l.remote.is_some() || l.credential.is_some() || l.credential_username.is_some() || l.known_hosts.is_some()) {
+        fail ConfigError { message: "${name}: remote, credential, credential_username and known_hosts belong in a repo's warden.yaml" }
+    }
+    if repo_layer && l.agent_name.is_some() {
+        fail ConfigError { message: "${name}: agent.name belongs in the wall's defaults.yaml" }
+    }
+    m.agent_name = set_opt(m.agent_name, l.agent_name)
+    m.pages_branch = set_opt(m.pages_branch, l.pages_branch)
+    m.timeout = set_opt(m.timeout, l.timeout)
+    m.remote = set_opt(m.remote, l.remote)
+    m.credential = set_opt(m.credential, l.credential)
+    m.credential_user = set_opt(m.credential_user, l.credential_username)
+    m.known_hosts = set_opt(m.known_hosts, l.known_hosts)
+    // rules, sorted for deterministic errors and output
+    let ids = Vec.new()
+    for (k, _) in l.rules.entries() { ids.push(k.clone()) }
+    ids.sort_by { (a, b) -> Ordering => a.cmp(b) }
+    for id in ids {
+        match l.rules.lookup(id) {
+            .Some(rr) => {
+                if !m.rules.contains(id.clone()) {
+                    if !builtin { fail ConfigError { message: "${name}: unknown rule ${id}" } }
+                    m.rules.insert(id.clone(), MRule {})
+                }
+                match m.rules.lookup(id.clone()) {
+                    .Some(mr) => {
+                        let nr = merge_rule(move mr, move rr, id.clone(), name, builtin)?
+                        m.rules.insert(id.clone(), nr)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    ()
+}
+
+// ---- limits and compile ----
+
+struct Bound {
+    key: str = ""
+    duration: bool = false
+    lo: i64 = 0
+    hi: i64 = 0
+}
+
+fn bound(key: str, lo: i64, hi: i64) -> Bound { Bound { key: key.clone(), lo: lo, hi: hi } }
+
+fn bound_dur(key: str, lo: i64, hi: i64) -> Bound { Bound { key: key.clone(), duration: true, lo: lo, hi: hi } }
+
+// rule_bounds is the single declaration of the limits each rule requires and
+// their range (REQ-PG-046). Durations are bounds in seconds.
+fn rule_bounds(id: str) -> Vec<Bound> {
+    match id {
+        "REF-COUNT" => [bound("max_refs", 1, 1_000)].to_vec(),
+        "CONTENT-BLOB" => [bound("min_base64", 20, 1_000_000), bound("min_hex", 20, 1_000_000)].to_vec(),
+        "META-UNSIGNED" => [bound("lookback", 0, 1_000)].to_vec(),
+        "META-BACKDATED" => [bound_dur("max_age", 60, 31_536_000)].to_vec(),
+        "META-FUTURE" => [bound_dur("max_skew", 0, 86_400)].to_vec(),
+        "SIZE-LIMIT" => [bound("max_files", 1, 10_000_000), bound("max_lines", 1, 10_000_000), bound("max_bytes", 1, 10_737_418_240), bound("max_file_bytes", 1, 10_737_418_240)].to_vec(),
+        "SIZE-LARGE" => [bound("max_files", 1, 10_000_000), bound("max_lines", 1, 10_000_000), bound("max_commits", 1, 10_000_000), bound("max_file_bytes", 1, 10_737_418_240)].to_vec(),
+        "SIZE-MASS-DELETE" => [bound("max_deleted_files", 1, 10_000_000), bound("max_deleted_share", 1, 100), bound("min_lines", 0, 1_000_000)].to_vec(),
+        "RATE-LIMIT" => [bound("max_pushes", 1, 10_000), bound_dur("window", 60, 604_800)].to_vec(),
+        "RATE-YELLOW-STREAK" => [bound("max_yellow", 1, 1_000), bound_dur("window", 60, 2_592_000)].to_vec(),
+        _ => Vec.new()
+    }
+}
+
+fn known_bound(bounds: [Bound], key: str) -> bool {
+    for b in bounds {
+        if b.key == key { return true }
+    }
+    false
+}
+
+fn int_limit(id: str, key: str, v: YamlVal) -> i64 fails { ConfigError } {
+    match v {
+        YamlVal.Int(n) => n
+        YamlVal.Str(_) => fail ConfigError { message: "rule ${id}: limit ${key} is not an integer" }
+    }
+}
+
+fn duration_limit(id: str, key: str, v: YamlVal) -> i64 fails { ConfigError } {
+    match v {
+        YamlVal.Str(s) => parse_duration_seconds(s)?
+        YamlVal.Int(_) => fail ConfigError { message: "rule ${id}: limit ${key} is not a duration" }
+    }
+}
+
+fn set_limit(mut r: Rule, key: str, n: i64) {
+    match key {
+        "max_refs" => r.max_refs = n
+        "min_base64" => r.min_base64 = n
+        "min_hex" => r.min_hex = n
+        "lookback" => r.lookback = n
+        "max_age" => r.max_age = n
+        "max_skew" => r.max_skew = n
+        "max_files" => r.max_files = n
+        "max_lines" => r.max_lines = n
+        "max_bytes" => r.max_bytes = n
+        "max_file_bytes" => r.max_file_bytes = n
+        "max_commits" => r.max_commits = n
+        "max_deleted_files" => r.max_deleted_files = n
+        "max_deleted_share" => r.max_deleted_share = n
+        "min_lines" => r.min_lines = n
+        "max_pushes" => r.max_pushes = n
+        "max_yellow" => r.max_yellow = n
+        "window" => r.window = n
+        _ => {}
+    }
+}
+
+// bind_limits parses, range-checks and binds every declared limit of a rule.
+fn bind_limits(move r: Rule, id: str, limits: Map<str, YamlVal>) -> Rule fails { ConfigError } {
+    let bounds = rule_bounds(id)
+    // every configured key must be a limit this rule declares
+    for (k, _) in limits.entries() {
+        if !known_bound(bounds.view_of(), k.clone()) {
+            fail ConfigError { message: "rule ${id}: limit ${k} is not used by this rule" }
+        }
+    }
+    let out = r
+    for b in bounds {
+        match limits.lookup(b.key) {
+            .Some(v) => {
+                let n = if b.duration { duration_limit(id, b.key, v)? } else { int_limit(id, b.key, v)? }
+                if n < b.lo || n > b.hi {
+                    if b.duration {
+                        fail ConfigError { message: "rule ${id}: limit ${b.key} ${n}s is out of range ${b.lo}s to ${b.hi}s" }
+                    } else {
+                        fail ConfigError { message: "rule ${id}: limit ${b.key} ${n} is out of range ${b.lo} to ${b.hi}" }
+                    }
+                }
+                set_limit(mut out, b.key, n)
+            }
+            .None => fail ConfigError { message: "rule ${id}: limit ${b.key} not set" }
+        }
+    }
+    out
+}
+
+// compile_rule compiles a merged rule into a Rule, validating color and limits.
+fn compile_rule(id: str, mr: MRule) -> Rule fails { ConfigError } {
+    if mr.color != "red" && mr.color != "yellow" {
+        fail ConfigError { message: "rule ${id}: color must be red or yellow, got \"${mr.color}\"" }
+    }
+    let r = Rule { id: id.clone(), enabled: mr.enabled, color: if mr.color == "red" { Color.Red } else { Color.Yellow } }
+    for p in mr.match_pats { r.match_pats.push(compile_or(p)?) }
+    for p in mr.allow { r.allow.push(compile_or(p)?) }
+    for p in mr.deny { r.deny.push(compile_or(p)?) }
+    bind_limits(move r, id, mr.limits)?
+}
+
+// ---- built-in defaults ----
+
+// defaults_yaml is the built-in defaults, embedded the same way the Go code
+// embeds defaults.yaml.
+fn defaults_yaml() -> str {
+    "pages_branch: gh-pages
+timeout: 60s
+gitleaks:
+  path: gitleaks
+forward:
+  atomic: true
+rules:
+  REF-DELETE: {color: red}
+  REF-NON-FF: {color: red}
+  REF-TAG-MOVE: {color: red}
+  REF-TAG-NEW: {color: yellow}
+  REF-NAMESPACE: {color: red}
+  REF-COUNT: {color: red, max_refs: 10}
+  PATH-RED:
+    color: red
+    match:
+      - '\\.github/workflows/.*'
+      - '\\.github/actions/.*'
+      - '\\.gitlab-ci\\.yml'
+      - '\\.(forgejo|gitea)/workflows/.*'
+      - '\\.circleci/.*'
+      - 'Jenkinsfile'
+      - '(.*/)?CODEOWNERS'
+      - '(LICENSE|COPYING)(\\..*)?'
+      - '\\.gitleaks\\.toml'
+      - '\\.gitleaksignore'
+      - '\\.trufflehog.*'
+      - '(?i)(.*/)?(AGENTS|CLAUDE|GEMINI)\\.md'
+      - '(?i)\\.cursor/rules/.*'
+      - '(?i)\\.github/copilot-instructions\\.md'
+  PATH-YELLOW:
+    color: yellow
+    match:
+      - '(.*/)?\\.gitattributes'
+      - '\\.gitmodules'
+      - '\\.lfsconfig'
+      - '\\.husky/.*'
+      - '\\.githooks/.*'
+      - 'lefthook\\.yml'
+      - '\\.pre-commit-config\\.yaml'
+      - '(.*/)?(package\\.json|package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock|go\\.mod|go\\.sum|Cargo\\.toml|Cargo\\.lock|pyproject\\.toml|uv\\.lock)'
+      - '(.*/)?requirements[^/]*\\.txt'
+      - '(.*/)?(\\.npmrc|\\.yarnrc[^/]*|pip\\.conf)'
+      - '(.*/)?Dockerfile[^/]*'
+      - '(.*/)?docker-compose[^/]*\\.ya?ml'
+      - '(.*/)?Makefile'
+      - '(scripts/)?[^/]*\\.sh'
+      - '\\.github/dependabot\\.yml'
+  MODE-EXEC: {color: yellow}
+  MODE-SYMLINK: {color: yellow}
+  MODE-SUBMODULE: {color: yellow}
+  CONTENT-SECRET: {color: red}
+  CONTENT-SCANNER-ALLOW: {color: red}
+  CONTENT-INVISIBLE: {color: red}
+  CONTENT-BINARY: {color: yellow}
+  CONTENT-BLOB: {color: yellow, min_base64: 200, min_hex: 100}
+  CONTENT-PAGES-SCRIPT: {color: yellow}
+  META-UNSIGNED: {color: yellow, lookback: 20}
+  META-BACKDATED: {color: yellow, max_age: 24h}
+  META-FUTURE: {color: yellow, max_skew: 10m}
+  SIZE-LIMIT: {color: red, max_files: 2000, max_lines: 50000, max_bytes: 50000000, max_file_bytes: 10000000}
+  SIZE-LARGE: {color: yellow, max_files: 200, max_lines: 5000, max_commits: 100, max_file_bytes: 1000000}
+  SIZE-MASS-DELETE: {color: yellow, max_deleted_files: 20, max_deleted_share: 50, min_lines: 100}
+  RATE-LIMIT: {color: red, max_pushes: 30, window: 1h}
+  RATE-YELLOW-STREAK: {color: red, max_yellow: 5, window: 24h}
+"
+}
+
+// ---- load ----
+
+fn build_config(m: Merged, repo_name: str, has_repo: bool) -> Config fails { ConfigError } {
+    if m.agent_name == "" {
+        fail ConfigError { message: "agent.name is required in defaults.yaml" }
+    }
+    let timeout = parse_duration_seconds(m.timeout)?
+    if timeout < 1 || timeout > 3600 {
+        fail ConfigError { message: "timeout ${m.timeout} is out of range 1s to 1h" }
+    }
+    if has_repo {
+        if m.remote == "" {
+            fail ConfigError { message: "repos/${repo_name}/warden.yaml: remote is required" }
+        }
+        check_remote(m.remote, m.credential, m.credential_user, m.known_hosts)?
+    }
+    let cfg = Config { pages_branch: m.pages_branch.clone(), rules: Map.new() }
+    let ids = Vec.new()
+    for (k, _) in m.rules.entries() { ids.push(k.clone()) }
+    ids.sort_by { (a, b) -> Ordering => a.cmp(b) }
+    for id in ids {
+        match m.rules.lookup(id) {
+            .Some(mr) => { cfg.rules.insert(id.clone(), compile_rule(id.clone(), mr)?) }
+            .None => {}
+        }
+    }
+    cfg
+}
+
+// load_merged merges three layers (built-in defaults, the wall's defaults.yaml,
+// the repo's warden.yaml) and builds a validated Config. `repo` may be "" when
+// loading the wall-only configuration.
+pub fn load_merged(wall: str, repo: str, repo_name: str) -> Config fails { ConfigError } {
+    let m = Merged {}
+    let bl = parse_layer("built-in defaults", defaults_yaml())?
+    apply_layer(mut m, "built-in defaults", move bl, false, true)?
+    if wall != "" {
+        let wl = parse_layer("wall defaults", wall)?
+        apply_layer(mut m, "wall defaults", move wl, false, false)?
+    }
+    let has_repo = repo != ""
+    if has_repo {
+        let rl = parse_layer("repos/${repo_name}/warden.yaml", repo)?
+        apply_layer(mut m, "repos/${repo_name}/warden.yaml", move rl, true, false)?
+    }
+    build_config(m, repo_name, has_repo)?
+}

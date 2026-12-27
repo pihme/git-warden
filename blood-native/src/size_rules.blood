@@ -1,0 +1,96 @@
+namespace warden
+
+/// size_rules applies SIZE-LIMIT (hard, red), SIZE-LARGE (soft, yellow) and
+/// SIZE-MASS-DELETE over every ref that changes files.
+pub fn size_rules(cfg: Config, d: Delta) -> Vec<Finding> fails { EvalError } {
+    let out = Vec.new()
+    let limit = rule(cfg, "SIZE-LIMIT")
+    let large = rule(cfg, "SIZE-LARGE")
+    let mass = rule(cfg, "SIZE-MASS-DELETE")
+    for rd in d.refs {
+        if rd.kind == Kind.Delete || rd.kind == Kind.Noop { continue }
+        let lines: i64 = 0
+        let deleted: i64 = 0
+        for fc in rd.files {
+            lines = lines + fc.added + fc.deleted
+            if fc.status == "D" { deleted = deleted + 1 }
+        }
+        let n_files: i64 = rd.files.len().to_i64()
+        let n_commits: i64 = rd.commits.len().to_i64()
+        // SIZE-LIMIT (hard)
+        if n_files > limit.max_files {
+            if fires(limit, rd.ref_name, true) {
+                out.push(Finding { rule: "SIZE-LIMIT", color: limit.color, ref_name: rd.ref_name.clone(), message: "${n_files} changed files (limit ${limit.max_files}); split the change into smaller pushes" })
+            }
+        }
+        if lines > limit.max_lines {
+            if fires(limit, rd.ref_name, true) {
+                out.push(Finding { rule: "SIZE-LIMIT", color: limit.color, ref_name: rd.ref_name.clone(), message: "${lines} changed lines (limit ${limit.max_lines}); split the change into smaller pushes" })
+            }
+        }
+        if rd.new_bytes > limit.max_bytes {
+            if fires(limit, rd.ref_name, true) {
+                out.push(Finding { rule: "SIZE-LIMIT", color: limit.color, ref_name: rd.ref_name.clone(), message: "${rd.new_bytes} bytes of new objects (limit ${limit.max_bytes})" })
+            }
+        }
+        // SIZE-LARGE (soft)
+        if n_files > large.max_files {
+            if fires(large, rd.ref_name, true) {
+                out.push(Finding { rule: "SIZE-LARGE", color: large.color, ref_name: rd.ref_name.clone(), message: "${n_files} changed files (limit ${large.max_files}); split the change into smaller pushes" })
+            }
+        }
+        if lines > large.max_lines {
+            if fires(large, rd.ref_name, true) {
+                out.push(Finding { rule: "SIZE-LARGE", color: large.color, ref_name: rd.ref_name.clone(), message: "${lines} changed lines (limit ${large.max_lines}); split the change into smaller pushes" })
+            }
+        }
+        if n_commits > large.max_commits {
+            if fires(large, rd.ref_name, true) {
+                out.push(Finding { rule: "SIZE-LARGE", color: large.color, ref_name: rd.ref_name.clone(), message: "${n_commits} new commits (limit ${large.max_commits})" })
+            }
+        }
+        for fc in rd.files {
+            if fc.status == "D" { continue }
+            if fc.new_size > limit.max_file_bytes {
+                if fires(limit, fc.path, true) {
+                    out.push(Finding { rule: "SIZE-LIMIT", color: limit.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file has ${fc.new_size} bytes (limit ${limit.max_file_bytes})" })
+                }
+            }
+            if fc.new_size > large.max_file_bytes {
+                if fires(large, fc.path, true) {
+                    out.push(Finding { rule: "SIZE-LARGE", color: large.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "file has ${fc.new_size} bytes (limit ${large.max_file_bytes})" })
+                }
+            }
+        }
+        if deleted > mass.max_deleted_files {
+            if fires(mass, rd.ref_name, true) {
+                out.push(Finding { rule: "SIZE-MASS-DELETE", color: mass.color, ref_name: rd.ref_name.clone(), message: "${deleted} files deleted (limit ${mass.max_deleted_files})" })
+            }
+        }
+        mass_delete_share(mut out, mass, rd)?
+    }
+    out
+}
+
+/// mass_delete_share fires SIZE-MASS-DELETE on a modified/renamed file whose
+/// removed-line share exceeds the limit, and fails closed when the old line
+/// count is missing (REQ-PG-004, REQ-PG-035). Fully deleted files (status D)
+/// count only toward max_deleted_files and are never share-checked.
+fn mass_delete_share(mut out: Vec<Finding>, mass: Rule, rd: RefDelta) -> () fails { EvalError } {
+    for fc in rd.files {
+        if (fc.status != "M" && fc.status != "R") || fc.binary || fc.deleted * 100 <= mass.min_lines * mass.max_deleted_share {
+            continue
+        }
+        if !mass.enabled { continue }
+        if !fc.old_lines_ok {
+            fail EvalError { message: "SIZE-MASS-DELETE: old line count missing" }
+        }
+        let old = fc.old_lines
+        if old > mass.min_lines && fc.deleted * 100 > old * mass.max_deleted_share {
+            if fires(mass, fc.path, true) {
+                out.push(Finding { rule: "SIZE-MASS-DELETE", color: mass.color, ref_name: rd.ref_name.clone(), path: fc.path.clone(), message: "${fc.deleted} of the file's ${old} lines removed (limit ${mass.max_deleted_share}%)" })
+            }
+        }
+    }
+    ()
+}

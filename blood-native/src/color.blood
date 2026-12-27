@@ -1,0 +1,21 @@
+namespace warden
+
+/// Color is the level of a finding: red > yellow > green.
+@derive(Copy, Eq, Show)
+pub enum Color {
+    Red
+    Yellow
+    Green
+}
+
+/// rank orders colors: red 2, yellow 1, green 0.
+fn rank(c: Color) -> i64 {
+    match c {
+        Color.Red => 2
+        Color.Yellow => 1
+        Color.Green => 0
+    }
+}
+
+/// worse reports whether a is worse than b (red > yellow > green).
+pub fn worse(a: Color, b: Color) -> bool { rank(a) > rank(b) }

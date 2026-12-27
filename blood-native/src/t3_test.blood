@@ -1,0 +1,141 @@
+namespace warden
+
+test "parse_duration_seconds parses common forms" {
+    assert parse_duration_seconds("60s")? == 60
+    assert parse_duration_seconds("24h")? == 86400
+    assert parse_duration_seconds("10m")? == 600
+    assert parse_duration_seconds("1h30m")? == 5400
+    assert parse_duration_seconds("8760h")? == 31536000
+    assert parse_duration_seconds("300ms")? == 0
+}
+
+test "load_merged builds the built-in defaults from a wall layer" {
+    let cfg = load_merged("agent:\n  name: test-agent\n", "", "")?
+    // the built-in pages_branch is kept
+    assert cfg.pages_branch == "gh-pages"
+    // every rule is on by default with its built-in color and limits
+    let rc = rule(cfg, "REF-COUNT")
+    assert rc.enabled
+    assert rc.color == Color.Red
+    assert rc.max_refs == 10
+    let pr = rule(cfg, "PATH-RED")
+    assert pr.enabled
+    assert pr.color == Color.Red
+    assert matches(pr, ".github/workflows/x")
+    let mk = rule(cfg, "META-BACKDATED")
+    assert mk.max_age == 86400
+    let rl = rule(cfg, "RATE-LIMIT")
+    assert rl.max_pushes == 30
+    assert rl.window == 3600
+}
+
+test "a wall layer overrides scalars and appends match lists" {
+    let cfg = load_merged("agent:\n  name: a\npages_branch: docs\nrules:\n  REF-COUNT: {color: yellow, max_refs: 5}\n  PATH-RED:\n    match:\n      - 'extra\\.yaml'\n", "", "")?
+    assert cfg.pages_branch == "docs"
+    let rc = rule(cfg, "REF-COUNT")
+    assert rc.color == Color.Yellow
+    assert rc.max_refs == 5
+    let pr = rule(cfg, "PATH-RED")
+    // built-in patterns are kept and the new one is appended
+    assert matches(pr, "extra.yaml")
+    assert matches(pr, ".github/workflows/x")
+}
+
+test "match_remove drops a built-in pattern exactly" {
+    let cfg = load_merged("agent:\n  name: a\nrules:\n  PATH-RED:\n    match_remove:\n      - '\\.github/workflows/.*'\n", "", "")?
+    let pr = rule(cfg, "PATH-RED")
+    assert !matches(pr, ".github/workflows/x")
+    assert matches(pr, "Jenkinsfile")
+}
+
+test "rule returns a disabled rule for an unknown id" {
+    let cfg = load_merged("agent:\n  name: a\n", "", "")?
+    let r = rule(cfg, "NO-SUCH-RULE")
+    assert !r.enabled
+    assert r.id == "NO-SUCH-RULE"
+}
+
+test "agent.name is required" {
+    let refused = try {
+        load_merged("", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "a wall layer may not introduce an unknown rule" {
+    let refused = try {
+        load_merged("agent:\n  name: a\nrules:\n  NO-SUCH-RULE: {color: red}\n", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "a wall layer may not add an unknown limit key" {
+    let refused = try {
+        load_merged("agent:\n  name: a\nrules:\n  REF-COUNT: {color: red, bogus_key: 3}\n", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "a rule must declare a red or yellow color" {
+    let refused = try {
+        load_merged("agent:\n  name: a\nrules:\n  REF-COUNT: {color: green, max_refs: 3}\n", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "a limit outside its range is refused, not clamped" {
+    let refused = try {
+        load_merged("agent:\n  name: a\nrules:\n  REF-COUNT: {color: red, max_refs: 5000}\n", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "timeout outside 1s..1h is refused" {
+    let refused = try {
+        load_merged("agent:\n  name: a\ntimeout: 2h\n", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "remote_kind classifies remotes" {
+    assert remote_kind("/abs/path")? == RemoteKind.Local
+    assert remote_kind("file:///x")? == RemoteKind.Local
+    assert remote_kind("https://github.com/a/b")? == RemoteKind.Https
+    assert remote_kind("http://x")? == RemoteKind.Https
+    assert remote_kind("ssh://git@host/x")? == RemoteKind.Ssh
+    assert remote_kind("git@github.com:a/b")? == RemoteKind.Ssh
+}
+
+test "remote_kind rejects unsupported schemes" {
+    let refused = try {
+        remote_kind("git://x/y")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "a repo layer without a remote is refused" {
+    let refused = try {
+        load_merged("agent:\n  name: a\n", "pages_branch: x\n", "repo")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "a repo layer needs a remote that passes its credential rules" {
+    // SSH needs a credential
+    let refused = try {
+        load_merged("agent:\n  name: a\n", "remote: ssh://host/x\n", "repo")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+    // a local remote with no credential is accepted
+    let ok = load_merged("agent:\n  name: a\n", "remote: /abs/path\n", "repo")?
+    assert ok.pages_branch == "gh-pages"
+}
