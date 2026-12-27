@@ -37,20 +37,32 @@ All in the `warden` namespace under `src/`, with `blood test` green (42 tests):
   `parse_git_version`.
 - `delta.blood` — `parse_commit`, `ident_time`, `remote_oids`, `rev_input`,
   `old_line_count`, `hunk_start`, `diff_header_path`, `parse_raw`,
-  `parse_numstat`.
+  `parse_numstat`, `peel`, `is_ancestor`, `merge_base`, `ref_kind`,
+  `batch_check`, `batch_commits`, `diff_files`, `added_lines`, and `normalize`
+  (the full delta construction, tested end-to-end against a real repo).
 - `journal.blood` — `Entry`/`RefSHA`/`Update` types and the pure queries:
   `streak_active`, `yellow_count`, `push_count`, `last_push`, `open_approval`,
   `approval_lease`, `find_rejected`, `ambiguous_rejected_prefix`.
+- `pushguard.blood` — `rate`, `streak`, `admit`, `approval_sentence` (the
+  journal rules + per-update admission).
+- `backupguard.blood` — `Defaults`/`Repo`, `valid_version`, `excluded`, and
+  the pure YAML parsing of `defaults.yaml`/`backup.yaml`.
+
+The full decision pipeline is wired end-to-end: `config` → `normalize` (real
+git) → `evaluate` → journal queries → `rate`/`streak` → `admit`.
 
 ## Not yet ported
 
-- `internal/rules/delta.go` `Normalize` orchestration (the git reads that build
-  a `Delta`), `internal/rules/secret.go` (`CONTENT-SECRET`, the gitleaks
-  subprocess), and the `CONTENT-PAGES-SCRIPT` host lookups.
-- `gitx.RunInput` (stdin), `gitx.RunBounded`/`LimitBuffer`/`TailBuffer`, and
+- `internal/rules/secret.go` (`CONTENT-SECRET`, the gitleaks subprocess) and
+  the `CONTENT-PAGES-SCRIPT` host lookups.
+- `gitx.RunBounded`/`LimitBuffer`/`TailBuffer` (bounded output) and
   `gitx.CheckGit` preflight.
 - `internal/journal` `Append`/`Read` (file I/O + JSON + flock).
-- `internal/pushguard`, `internal/backupguard`, and the two `cmd/` binaries.
+- `internal/pushguard` `hook`, `forward`, `serve`, `human`, `notify`,
+  `replay`, `preflight`, `bundle`, `repo` (the subprocess/HTTP/notification
+  plumbing).
+- `internal/backupguard` `preflight`, `bridge`, `everref`, `run`.
+- The two `cmd/` binaries.
 
 ## Findings so far
 
