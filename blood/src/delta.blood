@@ -238,3 +238,42 @@ pub fn parse_numstat(raw: str) -> Map<str, Numstat> fails { ConfigError } {
     }
     out
 }
+
+/// peel resolves oid to a commit; anything else fails closed.
+pub fn peel(g: Git, oid: str) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    run(g, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${oid}^{commit}"])?.trim()
+}
+
+/// is_ancestor reports whether a is an ancestor of b (exit 1 is "not ancestor").
+pub fn is_ancestor(g: Git, a: str, b: str) -> bool needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    try {
+        run(g, ["merge-base", "--is-ancestor", a.clone(), b.clone()])?
+        true
+    } catch {
+        GitError { exit_code, .. } if exit_code == 1 => false
+        _ => ?
+    }
+}
+
+/// merge_base returns the merge base of a and b, or "" when there is none.
+pub fn merge_base(g: Git, a: str, b: str) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    try {
+        line(g, ["merge-base", a.clone(), b.clone()])?
+    } catch {
+        GitError { exit_code, .. } if exit_code == 1 => ""
+        _ => ?
+    }
+}
+
+/// ref_kind computes the kind of a ref update against the remote's state.
+pub fn ref_kind(g: Git, new_oid: str, old_oid: str, is_tag: bool) -> Kind needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    if is_zero(new_oid) && is_zero(old_oid) { return Kind.Noop }
+    if is_zero(new_oid) { return Kind.Delete }
+    if new_oid == old_oid { return Kind.Noop }
+    let _nc = peel(g, new_oid.clone())?
+    if is_zero(old_oid) { return Kind.Create }
+    let oc = peel(g, old_oid.clone())?
+    if is_tag { return Kind.TagMove }
+    if is_ancestor(g, oc, new_oid.clone())? { return Kind.FF }
+    Kind.NonFF
+}
