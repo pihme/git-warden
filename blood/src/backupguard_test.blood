@@ -1,0 +1,37 @@
+namespace warden
+
+test "valid_version accepts semver forms and rejects others" {
+    assert valid_version("1.0.0")
+    assert valid_version("v2.45")
+    assert valid_version("3")
+    assert !valid_version("dev")
+    assert !valid_version("1.0.0.0")
+}
+
+test "excluded matches anchored branch patterns" {
+    let r = Repo { name: "r", remote: "/x", exclude_branches: [compile_pattern("release/.*")?] }
+    assert excluded(r, "release/2.0")
+    assert !excluded(r, "main")
+    assert !excluded(r, "feature/release")
+}
+
+test "parse_backup_repo validates and compiles excludes" {
+    let r = parse_backup_repo("r", "remote: /abs/path\nexclude_branches:\n  - 'release/.*'\n")?
+    assert r.remote == "/abs/path"
+    assert excluded(r, "release/1")
+}
+
+test "parse_backup_repo requires a remote" {
+    let refused = try {
+        parse_backup_repo("r", "credential: x\n")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "parse_backup_defaults reads everref and timeout" {
+    let d = parse_backup_defaults("everref:\n  path: /opt/everref\n  version: 1.2.3\ntimeout: 5m\n")?
+    assert d.everref == "/opt/everref"
+    assert d.everref_version == "1.2.3"
+    assert d.timeout == 300
+}

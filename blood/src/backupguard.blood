@@ -1,0 +1,90 @@
+namespace warden
+
+/// Defaults is defaults.yaml of a Backup Guard configuration directory.
+pub struct Defaults {
+    pub everref: str = "git-everref"
+    pub everref_version: str = "1.0.0"
+    pub notify_command: Vec<str> = []
+    pub state_dir: str = ""
+    pub timeout: i64 = 1800
+}
+
+/// Repo is repos/<name>/backup.yaml.
+pub struct Repo {
+    pub name: str = ""
+    pub remote: str = ""
+    pub credential: str = ""
+    pub credential_username: str = ""
+    pub known_hosts: str = ""
+    pub exclude_branches: Vec<regex.Matcher> = []
+}
+
+/// valid_version reports whether v matches [v]MAJOR[.MINOR[.PATCH]].
+pub fn valid_version(v: str) -> bool {
+    try {
+        let m = compile_or("^v?[0-9]+(\\.[0-9]+){0,2}$")?
+        m.matches(v)
+    } catch { _ => false }
+}
+
+/// excluded reports whether branch (without refs/heads/) is excluded.
+pub fn excluded(r: Repo, branch: str) -> bool {
+    for m in r.exclude_branches {
+        if m.matches(branch) { return true }
+    }
+    false
+}
+
+/// parse_backup_repo reads repos/<name>/backup.yaml into a Repo, validating the
+/// remote, credential and exclude patterns.
+pub fn parse_backup_repo(name: str, data: str) -> Repo fails { ConfigError } {
+    let doc = try { yaml.parse(data)? }
+        catch { yaml.Error { msg: m, .. } => fail ConfigError { message: "repos/${name}/backup.yaml: ${m}" } }
+    let root = match doc.root_id() { .Some(r) => r, .None => fail ConfigError { message: "repos/${name}/backup.yaml: empty document" } }
+    let remote = opt_str(doc, root, "remote") ?? ""
+    if remote == "" { fail ConfigError { message: "repos/${name}/backup.yaml: remote is required" } }
+    let credential = opt_str(doc, root, "credential") ?? ""
+    let credential_username = opt_str(doc, root, "credential_username") ?? ""
+    let known_hosts = opt_str(doc, root, "known_hosts") ?? ""
+    check_remote(remote.clone(), credential.clone(), credential_username.clone(), known_hosts.clone())?
+    let r = Repo {
+        name: name.clone(),
+        remote: remote.clone(),
+        credential: credential.clone(),
+        credential_username: credential_username.clone(),
+        known_hosts: known_hosts.clone(),
+    }
+    for p in str_list(doc, root, "exclude_branches") {
+        r.exclude_branches.push(compile_or(p)?)
+    }
+    r
+}
+
+/// parse_backup_defaults reads a defaults.yaml document into Defaults.
+pub fn parse_backup_defaults(data: str) -> Defaults fails { ConfigError } {
+    let doc = try { yaml.parse(data)? }
+        catch { yaml.Error { msg: m, .. } => fail ConfigError { message: "defaults.yaml: ${m}" } }
+    let root = match doc.root_id() { .Some(r) => r, .None => fail ConfigError { message: "defaults.yaml: empty document" } }
+    let d = Defaults {}
+    match doc.get(root, "everref") {
+        .Some(e) => {
+            d.everref = opt_str(doc, e, "path") ?? "git-everref"
+            let ver = opt_str(doc, e, "version") ?? "1.0.0"
+            if ver != "dev" && !valid_version(ver.clone()) {
+                fail ConfigError { message: "defaults.yaml: everref.version \"${ver}\" is neither a version like 1.0.0 nor \"dev\"" }
+            }
+            d.everref_version = ver
+        }
+        .None => {}
+    }
+    match doc.get(root, "notify") {
+        .Some(n) => { d.notify_command = str_list(doc, n, "command") }
+        .None => {}
+    }
+    d.state_dir = opt_str(doc, root, "state_dir") ?? "state"
+    d.timeout = match opt_str(doc, root, "timeout") {
+        .Some(t) => parse_duration_seconds(t)?
+        .None => 1800
+    }
+    d
+}
