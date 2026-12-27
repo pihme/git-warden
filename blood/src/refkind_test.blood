@@ -21,3 +21,19 @@ test "ref_kind classifies create/noop/delete/ff/nonff against real git" {
         assert ref_kind(g, oid.clone(), oid2.clone(), false)? == Kind.NonFF
     }
 }
+
+test "batch_check and batch_commits read objects over stdin" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/opencode/batch-test"
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "hello"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let cs = batch_commits(g, [oid.clone()])?
+        assert cs.len() == 1
+        assert cs[0].oid == oid
+        assert cs[0].message == "hello\n"
+        let sizes = batch_check(g, [oid.clone()])?
+        assert sizes.lookup(oid.clone()).is_some()
+    }
+}

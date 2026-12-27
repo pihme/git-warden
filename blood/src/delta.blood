@@ -277,3 +277,61 @@ pub fn ref_kind(g: Git, new_oid: str, old_oid: str, is_tag: bool) -> Kind needs 
     if is_ancestor(g, oc, new_oid.clone())? { return Kind.FF }
     Kind.NonFF
 }
+
+fn join_lines(oids: Vec<str>) -> str {
+    let s = std.text.join(oids, "\n")
+    s.push("\n")
+    s
+}
+
+fn find_byte_from(s: str, b: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+/// batch_check returns the object sizes of the given oids.
+pub fn batch_check(g: Git, oids: [str]) -> Map<str, i64> needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+    let out = Map.new<str, i64>()
+    if oids.len() == 0 { return out }
+    let res = run_input(g, ["cat-file", "--batch-check=%(objectname) %(objectsize)"], join_lines(oids.to_vec()))?
+    for l in split_lines(res) {
+        let f = fields(l.clone())
+        if f.len() == 2 && f[1] == "missing" {
+            fail ConfigError { message: "object ${f[0]} missing" }
+        }
+        if f.len() != 2 { fail ConfigError { message: "cat-file: unexpected \"${l}\"" } }
+        let n = try { std.num.parse_i64(f[1].clone())? } catch { _ => fail ConfigError { message: "cat-file: unexpected \"${l}\"" } }
+        out.insert(f[0].clone(), n)
+    }
+    out
+}
+
+/// batch_commits reads the metadata of the given commit oids.
+pub fn batch_commits(g: Git, oids: [str]) -> Vec<Commit> needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+    let res = Vec.new()
+    if oids.len() == 0 { return res }
+    let out = run_input(g, ["cat-file", "--batch"], join_lines(oids.to_vec()))?
+    let pos: u64 = 0
+    for _ in oids {
+        let hdr_end = match find_byte_from(out, 10, pos) {
+            .Some(i) => i
+            .None => fail ConfigError { message: "cat-file --batch: unexpected end" }
+        }
+        let header = out[pos..hdr_end].clone()
+        let f = fields(header.clone())
+        if f.len() != 3 || f[1] != "commit" {
+            fail ConfigError { message: "cat-file --batch: unexpected \"${header}\"" }
+        }
+        let size = try { std.num.parse_i64(f[2].clone())? } catch { _ => fail ConfigError { message: "cat-file --batch: bad size" } }
+        let body_start = hdr_end + 1
+        let body_end = body_start + size.to_u64()
+        let c = parse_commit(f[0].clone(), out[body_start..body_end].clone())?
+        res.push(c)
+        pos = body_end + 1
+    }
+    res
+}
