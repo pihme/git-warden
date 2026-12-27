@@ -1,0 +1,76 @@
+namespace warden
+
+fn cfg_with_rule(id: str, r: Rule) -> Config {
+    let m = Map.new<str, Rule>()
+    m.insert(id.clone(), r.clone())
+    Config { rules: m }
+}
+
+test "admit forwards an open approval with a matching tip" {
+    let entries = [
+        Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa", old_oid: "bbb" },
+    ]
+    let tips = Map.new<str, str>()
+    tips.insert("refs/heads/main", "bbb")
+    let updates = [Update { ref_name: "refs/heads/main", new_oid: "aaa" }]
+    let adm = admit(entries, "r", updates, tips)
+    assert adm.len() == 1
+    assert adm[0].decision == Decision.Forward
+    assert adm[0].lease == "bbb"
+}
+
+test "admit rechecks when there is no approval" {
+    let tips = Map.new<str, str>()
+    tips.insert("refs/heads/main", "bbb")
+    let updates = [Update { ref_name: "refs/heads/main", new_oid: "aaa" }]
+    let adm = admit([], "r", updates, tips)
+    assert adm[0].decision == Decision.Recheck
+    assert adm[0].lease == "bbb"
+}
+
+test "admit marks stale when the tip moved past the lease" {
+    let entries = [
+        Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa", old_oid: "bbb" },
+    ]
+    let tips = Map.new<str, str>()
+    tips.insert("refs/heads/main", "ccc")
+    let updates = [Update { ref_name: "refs/heads/main", new_oid: "aaa" }]
+    let adm = admit(entries, "r", updates, tips)
+    assert adm[0].decision == Decision.Stale
+    assert adm[0].lease == "bbb"
+}
+
+test "rate limits after max pushes within the window" {
+    let r = Rule { id: "RATE-LIMIT", enabled: true, color: Color.Red, max_pushes: 2, window: 3600 }
+    let cfg = cfg_with_rule("RATE-LIMIT", r)
+    let s = Step {
+        cfg: cfg,
+        entries: [Entry { event: EventPush, agent: "a", time: 100 }, Entry { event: EventPush, agent: "a", time: 200 }],
+        agent: "a",
+        now: 300,
+    }
+    let (limited, finding, warn) = rate(s)
+    assert limited
+    assert warn
+    assert finding.rule == "RATE-LIMIT"
+}
+
+test "streak worsens the verdict past the yellow limit" {
+    let r = Rule { id: "RATE-YELLOW-STREAK", enabled: true, color: Color.Red, max_yellow: 1, window: 3600 }
+    let cfg = cfg_with_rule("RATE-YELLOW-STREAK", r)
+    let s = Step {
+        cfg: cfg,
+        entries: [Entry { repo: "r", event: EventPush, verdict: "yellow", time: 100 }],
+        repo: "r",
+        now: 200,
+        id: "p1",
+    }
+    let (findings, verdict, line, crossed) = streak(s, [], Color.Yellow)
+    assert crossed
+    assert verdict == Color.Red
+    assert findings.len() == 1
+    match line {
+        .Some(e) => assert e.event == EventStreak
+        .None => assert false
+    }
+}

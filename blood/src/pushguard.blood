@@ -1,0 +1,98 @@
+namespace warden
+
+/// Decision is what the guard does with one ref of a push.
+@derive(Copy, Eq, Show)
+pub enum Decision {
+    Recheck
+    Forward
+    Stale
+}
+
+/// Admission is the classification of one update against the journal and the
+/// fresh remote tips.
+pub struct Admission {
+    pub update: Update = Update {}
+    pub decision: Decision = Decision.Recheck
+    pub lease: str = ""
+}
+
+/// Step applies the journal rules beside evaluate.
+pub struct Step {
+    pub cfg: Config = Config {}
+    pub entries: Vec<Entry> = []
+    pub agent: str = ""
+    pub repo: str = ""
+    pub now: i64 = 0
+    pub id: str = ""
+}
+
+/// rate reports whether this push is over RATE-LIMIT. warn is true only for
+/// the first limited push of a series.
+pub fn rate(s: Step) -> (bool, Finding, bool) {
+    let r = rule(s.cfg, "RATE-LIMIT")
+    if !r.enabled { return (false, Finding {}, false) }
+    let n = push_count(s.entries, s.agent, s.now, r.window)
+    if n < r.max_pushes { return (false, Finding {}, false) }
+    let finding = Finding { rule: "RATE-LIMIT", color: r.color, message: "${n + 1} pushes within ${r.window} (limit ${r.max_pushes})" }
+    let warn = match last_push(s.entries, s.agent) {
+        .Some(l) => l.reason != ReasonRateLimited
+        .None => true
+    }
+    (true, finding, warn)
+}
+
+/// streak may worsen the color and add a RATE-YELLOW-STREAK finding.
+pub fn streak(s: Step, move findings: Vec<Finding>, verdict: Color) -> (Vec<Finding>, Color, Option<Entry>, bool) {
+    let r = rule(s.cfg, "RATE-YELLOW-STREAK")
+    if !r.enabled { return (findings, verdict, .None, false) }
+    let v = verdict
+    if streak_active(s.entries, s.repo) {
+        findings.push(Finding { rule: r.id.clone(), color: r.color, message: "yellow streak active; waiting for a human to approve a SHA or reset the streak" })
+        let v2 = if worse(r.color, v) { r.color } else { v }
+        return (findings, v2, .None, true)
+    }
+    if v != Color.Yellow { return (findings, v, .None, false) }
+    let n = yellow_count(s.entries, s.repo, s.now, r.window) + 1
+    if n <= r.max_yellow { return (findings, v, .None, false) }
+    findings.push(Finding { rule: r.id.clone(), color: r.color, message: "${n} yellow rejections within ${r.window} (limit ${r.max_yellow})" })
+    let v2 = if worse(r.color, v) { r.color } else { v }
+    let line = Entry { time: s.now, event: EventStreak.clone(), id: s.id.clone(), agent: s.agent.clone(), repo: s.repo.clone() }
+    (findings, v2, .Some(line), true)
+}
+
+/// admit classifies every update once. tips maps ref names to the fresh
+/// ls-remote OID; a missing ref is the zero OID.
+pub fn admit(entries: [Entry], repo: str, updates: [Update], tips: Map<str, str>) -> Vec<Admission> {
+    let out = Vec.new()
+    for u in updates {
+        let tip = match tips.lookup(u.ref_name) {
+            .Some(t) => t
+            .None => ZeroOID.clone()
+        }
+        let tip = if tip == "" { ZeroOID.clone() } else { tip }
+        let a = Admission { update: u.clone(), decision: Decision.Recheck, lease: tip.clone() }
+        let (old, ok) = approval_lease(entries, repo, u.ref_name.clone(), u.new_oid.clone())
+        if !ok {
+            out.push(a)
+            continue
+        }
+        let old = if old == "" { ZeroOID.clone() } else { old }
+        a.lease = old.clone()
+        if tip != old {
+            a.decision = Decision.Stale
+        } else {
+            a.decision = Decision.Forward
+        }
+        out.push(a)
+    }
+    out
+}
+
+/// approval_sentence is what approve tells the human.
+pub fn approval_sentence(old: str) -> str {
+    if old == "" {
+        "The agent's next push of exactly this SHA to this ref is forwarded without re-checking. No lease base was recorded, so the lease is the zero OID and the ref must be absent."
+    } else {
+        "The agent's next push of exactly this SHA to this ref is forwarded without re-checking."
+    }
+}
