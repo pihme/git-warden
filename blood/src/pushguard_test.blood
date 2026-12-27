@@ -74,3 +74,33 @@ test "streak worsens the verdict past the yellow limit" {
         .None => assert false
     }
 }
+
+test "forward_args uses --force-with-lease for a forwarded non-ff" {
+    let rd = RefDelta { ref_name: "refs/heads/main", new_oid: "aaa", kind: Kind.NonFF }
+    let adm = [Admission { update: Update { ref_name: "refs/heads/main", new_oid: "aaa" }, decision: Decision.Forward, lease: "bbb" }]
+    let args = forward_args("url", true, [rd], adm, Result {})
+    assert args.contains("--atomic")
+    assert args.contains("--force-with-lease=refs/heads/main:bbb")
+    assert !args.contains("--force")
+    assert args.contains("aaa:refs/heads/main")
+}
+
+test "forward_args never uses --force for a plain ff" {
+    let rd = RefDelta { ref_name: "refs/heads/main", new_oid: "aaa", kind: Kind.FF }
+    let args = forward_args("url", false, [rd], [], Result {})
+    assert !args.contains("--force")
+    assert args.contains("aaa:refs/heads/main")
+}
+
+test "forward_args deletes with a leading colon" {
+    let rd = RefDelta { ref_name: "refs/heads/x", kind: Kind.Delete }
+    let args = forward_args("url", false, [rd], [], Result {})
+    assert args[args.len() - 1] == ":refs/heads/x"
+}
+
+test "remote_message detects a rejected ref and redacts the url" {
+    let (msg, rejected) = remote_message("https://h/x", "!\trefs/heads/main:refs/heads/main\t[rejected] (non-fast-forward)\n", "fatal: https://h/x denied\n")
+    assert rejected
+    assert msg.contains("main: [rejected]")
+    assert msg.contains("<remote>")
+}

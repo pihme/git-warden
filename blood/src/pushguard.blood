@@ -96,3 +96,72 @@ pub fn approval_sentence(old: str) -> str {
         "The agent's next push of exactly this SHA to this ref is forwarded without re-checking."
     }
 }
+
+/// lease_rule maps a ref kind to the rule that must have explicitly allowed it
+/// before the guard forwards it with a lease.
+fn lease_rule(kind: Kind) -> Option<str> {
+    match kind {
+        Kind.NonFF => .Some("REF-NON-FF")
+        Kind.TagMove => .Some("REF-TAG-MOVE")
+        Kind.Delete => .Some("REF-DELETE")
+        _ => .None
+    }
+}
+
+/// forward_args builds the git push arguments for the checked updates. It never
+/// uses --force. A non-fast-forward, tag move or delete gets
+/// --force-with-lease=<ref>:<lease> when the admission forwarded that ref or
+/// allow(rule, ref) is true.
+pub fn forward_args(url: str, atomic: bool, refs: [RefDelta], admitted: [Admission], res: Result) -> Vec<str> {
+    let by_ref = Map.new<str, Admission>()
+    for a in admitted {
+        by_ref.insert(a.update.ref_name.clone(), a.clone())
+    }
+    let opts = Vec.new()
+    opts.push("push")
+    opts.push("--porcelain")
+    if atomic { opts.push("--atomic") }
+    let specs = Vec.new()
+    for rd in refs {
+        if rd.kind == Kind.Noop { continue }
+        match lease_rule(rd.kind) {
+            .Some(rule) => match by_ref.lookup(rd.ref_name.clone()) {
+                .Some(a) => if a.decision == Decision.Forward || is_allowed(res.clone(), rule.clone(), rd.ref_name.clone()) {
+                    opts.push("--force-with-lease=${rd.ref_name}:${a.lease}")
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        if rd.kind == Kind.Delete {
+            specs.push(":${rd.ref_name}")
+        } else {
+            specs.push("${rd.new_oid}:${rd.ref_name}")
+        }
+    }
+    if specs.len() == 0 { return [] }
+    let out = Vec.new()
+    for o in opts { out.push(o.clone()) }
+    out.push(url.clone())
+    for s in specs { out.push(s.clone()) }
+    out
+}
+
+/// remote_message condenses git push --porcelain output and reports whether the
+/// remote rejected at least one ref. The remote URL is not passed on.
+pub fn remote_message(url: str, stdout: str, stderr: str) -> (str, bool) {
+    let lines = Vec.new()
+    let rejected: bool = false
+    for l in split_lines(stdout) {
+        let f = splitn(l.clone(), "\t", 3)
+        if f.len() == 3 && f[0] == "!" {
+            rejected = true
+            let dst = cut_once(f[1].clone(), ":").0
+            lines.push("${dst}: ${f[2]}")
+        }
+    }
+    for l in split_lines(stderr) {
+        lines.push(l.replace(url.clone(), "<remote>"))
+    }
+    (std.text.join(lines, "\n"), rejected)
+}
