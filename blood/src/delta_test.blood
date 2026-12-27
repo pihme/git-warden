@@ -48,3 +48,33 @@ test "diff_header_path strips prefixes and timestamps" {
     assert diff_header_path("b/a.txt\t2024-01-01") == "a.txt"
     assert diff_header_path("/dev/null") == ""
 }
+
+test "parse_raw reads a diff-tree --raw entry" {
+    let raw = ":100644 100644 abc123 def456 M\0src/a.go\0"
+    let files = parse_raw(raw)?
+    assert files.len() == 1
+    assert files[0].status == "M"
+    assert files[0].old_mode == "100644"
+    assert files[0].new_mode == "100644"
+    assert files[0].path == "src/a.go"
+}
+
+test "parse_raw reads a rename as old_path and path" {
+    let raw = ":100644 100644 abc123 def456 R100\0old/name.go\0new/name.go\0"
+    let files = parse_raw(raw)?
+    assert files.len() == 1
+    assert files[0].status == "R"
+    assert files[0].old_path == "old/name.go"
+    assert files[0].path == "new/name.go"
+}
+
+test "parse_numstat reads counts and binary" {
+    let raw = "10\t2\tsrc/a.go\0-\t-\tbin.dat\0"
+    let m = parse_numstat(raw)?
+    let a = m.lookup("src/a.go").unwrap_or(Numstat {})
+    assert a.added == 10
+    assert a.deleted == 2
+    assert !a.binary
+    let b = m.lookup("bin.dat").unwrap_or(Numstat {})
+    assert b.binary
+}

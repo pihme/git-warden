@@ -122,3 +122,119 @@ fn unquote(s: str) -> str {
     }
     s.clone()
 }
+
+/// fields splits on spaces and drops empty parts (like strings.Fields for the
+/// space-separated diff-tree --raw headers).
+fn fields(s: str) -> Vec<str> {
+    let out = Vec.new()
+    for t in s.split(" ") {
+        if t != "" { out.push(t.clone()) }
+    }
+    out
+}
+
+/// splitn splits s on sep into at most n parts (like strings.SplitN).
+fn splitn(s: str, sep: str, n: i64) -> Vec<str> {
+    let out = Vec.new()
+    if n <= 0 { return out }
+    if n == 1 { out.push(s.clone()); return out }
+    let rest = s.clone()
+    let count: i64 = 0
+    while count < n - 1 {
+        match find_opt(rest, sep) {
+            .Some(i) => {
+                out.push(rest[0..i].clone())
+                rest = rest[i + sep.len()..].clone()
+                count = count + 1
+            }
+            .None => { out.push(rest.clone()); return out }
+        }
+    }
+    out.push(rest.clone())
+    out
+}
+
+/// parse_raw parses diff-tree --raw -z output into FileChanges.
+pub fn parse_raw(raw: str) -> Vec<FileChange> fails { ConfigError } {
+    let parts = raw.split("\0")
+    let out = Vec.new()
+    let i: u64 = 0
+    let n = parts.len()
+    while i < n {
+        let head = parts[i]
+        if head == "" { i = i + 1; continue }
+        if !head.starts_with(":") {
+            fail ConfigError { message: "diff-tree: unexpected raw entry \"${head}\"" }
+        }
+        let fs = fields(head[1..].clone())
+        if fs.len() != 5 || i + 1 >= n {
+            fail ConfigError { message: "diff-tree: malformed raw entry \"${head}\"" }
+        }
+        let fc = FileChange {
+            old_mode: fs[0].clone(),
+            new_mode: fs[1].clone(),
+            old_blob: fs[2].clone(),
+            new_blob: fs[3].clone(),
+            status: fs[4][0..1].clone(),
+        }
+        i = i + 1
+        fc.path = parts[i].clone()
+        if fc.status == "R" || fc.status == "C" {
+            if i + 1 >= n {
+                fail ConfigError { message: "diff-tree: malformed rename entry \"${head}\"" }
+            }
+            i = i + 1
+            fc.old_path = fc.path
+            fc.path = parts[i].clone()
+            if fc.status == "C" {
+                fc.status = "A"
+                fc.old_path = ""
+            }
+        }
+        out.push(fc)
+        i = i + 1
+    }
+    out
+}
+
+/// Numstat is the added/deleted count of one numstat entry.
+pub struct Numstat {
+    pub added: i64 = 0
+    pub deleted: i64 = 0
+    pub binary: bool = false
+}
+
+/// parse_numstat parses diff-tree --numstat -z output.
+pub fn parse_numstat(raw: str) -> Map<str, Numstat> fails { ConfigError } {
+    let parts = raw.split("\0")
+    let out = Map.new<str, Numstat>()
+    let i: u64 = 0
+    let n = parts.len()
+    while i < n {
+        let entry = parts[i]
+        if entry == "" { i = i + 1; continue }
+        let f = splitn(entry.clone(), "\t", 3)
+        if f.len() != 3 {
+            fail ConfigError { message: "diff-tree: malformed numstat entry \"${entry}\"" }
+        }
+        let s = Numstat {}
+        if f[0] == "-" && f[1] == "-" {
+            s.binary = true
+        } else {
+            s.added = try { std.num.parse_i64(f[0].clone())? } catch { _ => fail ConfigError { message: "diff-tree: malformed numstat entry \"${entry}\"" } }
+            s.deleted = try { std.num.parse_i64(f[1].clone())? } catch { _ => fail ConfigError { message: "diff-tree: malformed numstat entry \"${entry}\"" } }
+        }
+        let path = f[2].clone()
+        if path == "" {
+            if i + 2 >= n {
+                fail ConfigError { message: "diff-tree: malformed numstat rename \"${entry}\"" }
+            }
+            i = i + 2
+            out.insert(parts[i].clone(), s)
+        } else {
+            out.insert(path, s)
+        }
+        i = i + 1
+    }
+    out
+}
