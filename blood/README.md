@@ -32,36 +32,43 @@ All in the `warden` namespace under `src/`, with `blood test` green (42 tests):
 - `duration.blood` — Go `time.Duration` parsing (`60s`, `24h`, `1h30m`).
 - `remote.blood` — remote classification + credential rules.
 - `gitx.blood` — `ZeroOID`/`is_zero`, `EmptyTree`, `split_lines`, `shell_quote`,
-  the `Git` struct with `run`/`line`/`lines` over `std.sys.Process`
-  (`needs { std.sys.Process }`, timeout, exit-code → `GitError`), and
-  `parse_git_version`.
+  the `Git` struct with `run`/`line`/`lines`/`run_input` (stdin) over
+  `std.sys.Process` (`needs { std.sys.Process }`, timeout, exit-code →
+  `GitError`), `parse_git_version` and `check_git_version`.
 - `delta.blood` — `parse_commit`, `ident_time`, `remote_oids`, `rev_input`,
   `old_line_count`, `hunk_start`, `diff_header_path`, `parse_raw`,
   `parse_numstat`, `peel`, `is_ancestor`, `merge_base`, `ref_kind`,
   `batch_check`, `batch_commits`, `diff_files`, `added_lines`, and `normalize`
   (the full delta construction, tested end-to-end against a real repo).
-- `journal.blood` — `Entry`/`RefSHA`/`Update` types and the pure queries:
-  `streak_active`, `yellow_count`, `push_count`, `last_push`, `open_approval`,
-  `approval_lease`, `find_rejected`, `ambiguous_rejected_prefix`.
-- `pushguard.blood` — `rate`, `streak`, `admit`, `approval_sentence` (the
-  journal rules + per-update admission).
+- `journal.blood` — `Entry`/`RefSHA`/`Update` types, the pure queries
+  (`streak_active`, `yellow_count`, `push_count`, `last_push`, `open_approval`,
+  `approval_lease`, `find_rejected`, `ambiguous_rejected_prefix`), and
+  `entry_to_json`/`entry_from_json` (`std.json`).
+- `pushguard.blood` — `rate`, `streak`, `admit`, `approval_sentence`,
+  `forward_args` (never `--force`, `--force-with-lease` only for
+  forwarded/allowed non-ff/tag-move/delete), and `remote_message`.
+- `hook.blood` — `parse_updates`, the agent-facing message constants,
+  `short_sha`, `missing_objects`.
 - `backupguard.blood` — `Defaults`/`Repo`, `valid_version`, `excluded`, and
   the pure YAML parsing of `defaults.yaml`/`backup.yaml`.
+- `everref.blood` — `parse_everref_version`, `major_version`, `last_lines`,
+  `truncate`, `tail_text`. `notify.blood` — `quote_commits` and the
+  `Untrusted` types.
 
 The full decision pipeline is wired end-to-end: `config` → `normalize` (real
-git) → `evaluate` → journal queries → `rate`/`streak` → `admit`.
+git) → `evaluate` → journal queries → `rate`/`streak` → `admit` →
+`forward_args`.
 
 ## Not yet ported
 
 - `internal/rules/secret.go` (`CONTENT-SECRET`, the gitleaks subprocess) and
   the `CONTENT-PAGES-SCRIPT` host lookups.
-- `gitx.RunBounded`/`LimitBuffer`/`TailBuffer` (bounded output) and
-  `gitx.CheckGit` preflight.
-- `internal/journal` `Append`/`Read` (file I/O + JSON + flock).
-- `internal/pushguard` `hook`, `forward`, `serve`, `human`, `notify`,
-  `replay`, `preflight`, `bundle`, `repo` (the subprocess/HTTP/notification
-  plumbing).
-- `internal/backupguard` `preflight`, `bridge`, `everref`, `run`.
+- `gitx.RunBounded`/`LimitBuffer`/`TailBuffer` (bounded output) and the
+  `gitx.Remote` credential helpers.
+- `internal/journal` `Append`/`Read` file I/O and `flock`.
+- `internal/pushguard` `hook.Run` orchestration, `serve`, `human`, `replay`,
+  `preflight`, `bundle`, and `notify` command running.
+- `internal/backupguard` `preflight`, `bridge`, `run`.
 - The two `cmd/` binaries.
 
 ## Findings so far
