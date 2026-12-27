@@ -2,7 +2,9 @@ namespace warden
 
 test "ref_kind classifies create/noop/delete/ff/nonff against real git" {
     provide { std.sys.Host } {
-        let dir = "/tmp/opencode/refkind-test"
+        let td = std.r#test.TempDir.with_prefix("refkind")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
         run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
         let g = Git { dir: dir.clone() }
         // first commit
@@ -24,7 +26,9 @@ test "ref_kind classifies create/noop/delete/ff/nonff against real git" {
 
 test "batch_check and batch_commits read objects over stdin" {
     provide { std.sys.Host } {
-        let dir = "/tmp/opencode/batch-test"
+        let td = std.r#test.TempDir.with_prefix("batch")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
         run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
         let g = Git { dir: dir.clone() }
         run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "hello"])?

@@ -2,7 +2,9 @@ namespace warden
 
 test "normalize then evaluate detects an invisible character (end to end)" {
     provide { std.sys.Host } {
-        let dir = "/tmp/opencode/e2e-test"
+        let td = std.r#test.TempDir.with_prefix("e2e")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
         run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
         let g = Git { dir: dir.clone() }
         std.sys.write_text("${dir}/a.txt", "hello\u{200B}world\n")?
