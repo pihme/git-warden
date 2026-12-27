@@ -1,0 +1,80 @@
+namespace warden
+
+/// ConfigError is an error from config loading, remote checks or duration
+/// parsing. It carries a message the same way the Go code uses fmt.Errorf.
+pub struct ConfigError {
+    pub message: str = ""
+}
+
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn is_alpha_byte(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) }
+
+/// parse_i64_digits parses a run of ASCII digits at s[from..to) into an i64.
+fn parse_i64_digits(s: str, from: u64, to: u64) -> i64 fails { ConfigError } {
+    let n: i64 = 0
+    let i = from
+    while i < to {
+        n = n * 10 + (s.byte(i).to_i64() - 48)
+        i = i + 1
+    }
+    n
+}
+
+/// parse_duration_seconds parses a Go time.Duration string ("60s", "24h",
+/// "10m", "1h30m", "300ms") and returns the whole number of seconds.
+pub fn parse_duration_seconds(s: str) -> i64 fails { ConfigError } {
+    let total_ns: i64 = 0
+    let n = s.len()
+    let neg = n > 0 && s.byte(0) == 45
+    let idx: u64 = if neg { 1 } else { 0 }
+    if idx == n { fail ConfigError { message: "invalid duration \"${s}\"" } }
+    while idx < n {
+        let start = idx
+        while idx < n && is_digit(s.byte(idx)) { idx = idx + 1 }
+        if idx == start {
+            fail ConfigError { message: "invalid duration \"${s}\": missing number" }
+        }
+        let int_part = parse_i64_digits(s, start, idx)?
+        // optional fraction
+        let frac: i64 = 0
+        let scale: i64 = 1
+        if idx < n && s.byte(idx) == 46 {
+            idx = idx + 1
+            let fstart = idx
+            while idx < n && is_digit(s.byte(idx)) { idx = idx + 1 }
+            if idx == fstart {
+                fail ConfigError { message: "invalid duration \"${s}\": fraction with no digits" }
+            }
+            let f: i64 = 0
+            let sc: i64 = 1
+            let j = fstart
+            while j < idx {
+                if sc < 1_000_000_000 {
+                    f = f * 10 + (s.byte(j).to_i64() - 48)
+                    sc = sc * 10
+                }
+                j = j + 1
+            }
+            frac = f
+            scale = sc
+        }
+        let ustart = idx
+        while idx < n && is_alpha_byte(s.byte(idx)) { idx = idx + 1 }
+        let unit = s[ustart..idx].clone()
+        let mult: i64 = match unit {
+            "ns" => 1
+            "us" => 1_000
+            "µs" => 1_000
+            "μs" => 1_000
+            "ms" => 1_000_000
+            "s" => 1_000_000_000
+            "m" => 60_000_000_000
+            "h" => 3_600_000_000_000
+            _ => fail ConfigError { message: "invalid duration \"${s}\": unknown unit \"${unit}\"" }
+        }
+        total_ns = total_ns + int_part * mult + frac * mult / scale
+    }
+    let ns = if neg { -total_ns } else { total_ns }
+    ns / 1_000_000_000
+}

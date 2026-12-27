@@ -1,0 +1,70 @@
+namespace warden
+
+/// RemoteKind classifies a remote by how the guard authenticates to it.
+@derive(Copy, Eq, Show)
+pub enum RemoteKind {
+    Local
+    Ssh
+    Https
+}
+
+/// compile_or compiles a pattern for whole-input matching, or fails with a
+/// ConfigError (the fixed internal patterns always compile).
+fn compile_or(pat: str) -> regex.Matcher fails { ConfigError } {
+    try { regex.Matcher.compile(pat, regex.CompileOptions {})? }
+    catch { regex.Refused { .. } => fail ConfigError { message: "internal: pattern refused: ${pat}" } }
+}
+
+/// remote_kind classifies a remote the way config.RemoteKind does in Go.
+pub fn remote_kind(remote: str) -> RemoteKind fails { ConfigError } {
+    if remote.starts_with("file://") || remote.starts_with("/") || remote.starts_with("./") || remote.starts_with("../") {
+        return RemoteKind.Local
+    }
+    if remote.starts_with("ssh://") || remote.starts_with("git+ssh://") || remote.starts_with("ssh+git://") {
+        return RemoteKind.Ssh
+    }
+    if remote.starts_with("https://") || remote.starts_with("http://") {
+        return RemoteKind.Https
+    }
+    if remote.contains("://") {
+        fail ConfigError { message: "unsupported remote URL scheme: ${remote}" }
+    }
+    let scp = compile_or("^(?:[^@/]+@)?[^/:]+:")?
+    if regex.is_match(scp, remote) {
+        return RemoteKind.Ssh
+    }
+    RemoteKind.Local
+}
+
+fn valid_user_matches(user: str) -> bool fails { ConfigError } {
+    let m = compile_or("^[A-Za-z0-9._+@-]{1,128}$")?
+    m.matches(user)
+}
+
+/// check_remote applies the rules both guards share for a repo's remote and
+/// its credential settings.
+pub fn check_remote(remote: str, credential: str, credential_user: str, known_hosts: str) -> () fails { ConfigError } {
+    let kind = remote_kind(remote)?
+    if kind == RemoteKind.Local && !remote.starts_with("/") && !remote.starts_with("file://") {
+        fail ConfigError { message: "a local remote must be an absolute path or a file:// URL, not ${remote}" }
+    }
+    if kind == RemoteKind.Ssh && credential == "" {
+        fail ConfigError { message: "remote ${remote} needs a credential (an SSH private key file)" }
+    }
+    if kind == RemoteKind.Https && credential == "" {
+        fail ConfigError { message: "remote ${remote} needs a credential (a token file)" }
+    }
+    if kind == RemoteKind.Local && credential != "" {
+        fail ConfigError { message: "a local remote takes no credential" }
+    }
+    if credential_user != "" && kind != RemoteKind.Https {
+        fail ConfigError { message: "credential_username only applies to https:// and http:// remotes" }
+    }
+    if known_hosts != "" && kind != RemoteKind.Ssh {
+        fail ConfigError { message: "known_hosts only applies to SSH remotes" }
+    }
+    if credential_user != "" && !valid_user_matches(credential_user)? {
+        fail ConfigError { message: "credential_username \"${credential_user}\": only letters, digits and . _ + @ - are allowed" }
+    }
+    ()
+}

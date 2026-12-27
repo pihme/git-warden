@@ -1,0 +1,39 @@
+namespace warden
+
+test "parse_duration_seconds parses common forms" {
+    assert parse_duration_seconds("60s")? == 60
+    assert parse_duration_seconds("24h")? == 86400
+    assert parse_duration_seconds("10m")? == 600
+    assert parse_duration_seconds("1h30m")? == 5400
+    assert parse_duration_seconds("8760h")? == 31536000
+    assert parse_duration_seconds("300ms")? == 0
+}
+
+test "remote_kind classifies remotes" {
+    assert remote_kind("/abs/path")? == RemoteKind.Local
+    assert remote_kind("file:///x")? == RemoteKind.Local
+    assert remote_kind("https://github.com/a/b")? == RemoteKind.Https
+    assert remote_kind("http://x")? == RemoteKind.Https
+    assert remote_kind("ssh://git@host/x")? == RemoteKind.Ssh
+    assert remote_kind("git@github.com:a/b")? == RemoteKind.Ssh
+}
+
+test "remote_kind rejects unsupported schemes" {
+    let refused = try {
+        remote_kind("git://x/y")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "check_remote requires a credential for SSH" {
+    let refused = try {
+        check_remote("ssh://host/x", "", "", "")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "check_remote accepts a local remote with no credential" {
+    check_remote("/abs/path", "", "", "")?
+}
