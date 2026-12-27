@@ -1,0 +1,137 @@
+namespace warden
+
+/// ZeroOID is the all-zero object name used for created and deleted refs.
+pub const ZeroOID: str = "0000000000000000000000000000000000000000"
+
+/// EmptyTree is the SHA-1 empty tree object.
+pub const EmptyTree: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+/// is_zero reports whether oid is all zeros (SHA-1 or SHA-256).
+pub fn is_zero(oid: str) -> bool {
+    if oid == "" { return false }
+    for b in std.bytes.of_str(oid) {
+        if b != 48 { return false }
+    }
+    true
+}
+
+/// split_lines splits s into non-empty lines (trimming trailing CR).
+pub fn split_lines(s: str) -> Vec<str> {
+    let out = Vec.new()
+    for l in s.split("\n") {
+        let t = trim_right_cr(l)
+        if t != "" { out.push(t) }
+    }
+    out
+}
+
+fn trim_right_cr(s: str) -> str {
+    if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// shell_quote quotes s for a POSIX shell.
+pub fn shell_quote(s: str) -> str {
+    let out = "'".clone()
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+/// GitError is a failed git command with its stderr and exit code.
+pub struct GitError {
+    pub args: str = ""
+    pub stderr: str = ""
+    pub exit_code: i64 = -1
+}
+
+fn exit_code(e: std.sys.Exit) -> i64 {
+    match e {
+        std.sys.Exit.Code { code } => code.to_i64()
+        _ => -1
+    }
+}
+
+/// Git runs git commands in one repository.
+pub struct Git {
+    pub dir: str = ""
+    pub bin: str = ""
+    pub timeout_ns: u64 = 0
+}
+
+fn build_command(g: Git, args: [str]) -> std.sys.Command {
+    let bin = if g.bin == "" { "git".clone() } else { g.bin.clone() }
+    let c = std.sys.command(bin)
+    for a in args { std.sys.arg(mut c, a) }
+    if g.dir != "" { std.sys.in_dir(mut c, g.dir.clone()) }
+    if g.timeout_ns > 0 { std.sys.timeout(mut c, g.timeout_ns) }
+    c
+}
+
+/// run runs git and returns stdout, or a GitError on a non-zero exit.
+pub fn run(g: Git, args: [str]) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = try {
+        std.sys.Process.run(build_command(g, args))?
+    } catch {
+        std.sys.Nonzero { output } => fail GitError {
+            args: std.text.join(args.to_vec(), " "),
+            stderr: output.stderr,
+            exit_code: exit_code(output.status)
+        }
+        _ => ?
+    }
+    out.stdout
+}
+
+/// line runs git and returns the trimmed first line of stdout.
+pub fn line(g: Git, args: [str]) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = run(g, args)?
+    let parts = out.split("\n")
+    match parts.get_view(0) {
+        .Some(s) => s.trim()
+        .None => ""
+    }
+}
+
+/// lines runs git and returns the non-empty lines of stdout.
+pub fn lines(g: Git, args: [str]) -> Vec<str> needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    split_lines(run(g, args)?)
+}
+
+/// parse_git_version parses "git version 2.47.3" (and vendor suffixes).
+pub fn parse_git_version(s: str) -> Option<(i64, i64)> {
+    let prefix = "git version "
+    if !s.starts_with(prefix) { return .None }
+    let rest = s[prefix.len()..]
+    match parse_two_ints(rest) {
+        .Some((maj, min)) => .Some((maj, min))
+        .None => .None
+    }
+}
+
+fn parse_two_ints(s: str) -> Option<(i64, i64)> {
+    let n = s.len()
+    let i: u64 = 0
+    let major_start = i
+    while i < n && is_ascii_digit(s.byte(i)) { i = i + 1 }
+    if i == major_start { return .None }
+    let major = parse_i64_ascii(s, major_start, i)
+    if i >= n || s.byte(i) != 46 { return .None }
+    i = i + 1
+    let minor_start = i
+    while i < n && is_ascii_digit(s.byte(i)) { i = i + 1 }
+    if i == minor_start { return .None }
+    let minor = parse_i64_ascii(s, minor_start, i)
+    .Some((major, minor))
+}
+
+fn is_ascii_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn parse_i64_ascii(s: str, from: u64, to: u64) -> i64 {
+    let n: i64 = 0
+    let i = from
+    while i < to {
+        n = n * 10 + (s.byte(i).to_i64() - 48)
+        i = i + 1
+    }
+    n
+}

@@ -1,0 +1,38 @@
+namespace warden
+
+test "is_zero detects all-zero oids" {
+    assert is_zero("0000000000000000000000000000000000000000")
+    assert !is_zero("0000000000000000000000000000000000000001")
+    assert !is_zero("")
+}
+
+test "split_lines trims CR and drops empties" {
+    let l = split_lines("a\nb\r\n\nc\n")
+    assert l.len() == 3
+    assert l[0] == "a"
+    assert l[1] == "b"
+    assert l[2] == "c"
+}
+
+test "shell_quote quotes for a POSIX shell" {
+    assert shell_quote("abc") == "'abc'"
+    assert shell_quote("a'b") == "'a'\\''b'"
+}
+
+test "parse_git_version reads major.minor" {
+    let (maj, min) = parse_git_version("git version 2.47.3") ?? (-1, -1)
+    assert maj == 2
+    assert min == 47
+}
+
+test "run git version through the subprocess wrapper" {
+    provide { std.sys.Host } {
+        let g = Git {}
+        let out = line(g, ["version"])?
+        // this machine ships git 2.39.5 (below git-warden's 2.42 floor), but
+        // the wrapper must still run git and parse the version.
+        let (maj, min) = parse_git_version(out) ?? (-1, -1)
+        assert maj == 2
+        assert min >= 0
+    }
+}
