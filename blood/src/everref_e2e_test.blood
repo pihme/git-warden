@@ -1,0 +1,31 @@
+namespace warden
+
+test "everref backs up a branch end to end" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("everref")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        // bare remote with a branch
+        run(Git {}, ["init", "--quiet", "--bare", "${dir}/remote.git"])?
+        run(Git {}, ["init", "--quiet", "-b", "main", "${dir}/work"])?
+        let w = Git { dir: "${dir}/work".clone() }
+        run(w, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "c1"])?
+        run(w, ["remote", "add", "origin", "${dir}/remote.git"])?
+        run(w, ["push", "-q", "-u", "origin", "main"])?
+        // bare backup + bridge clone
+        run(Git {}, ["init", "--quiet", "--bare", "${dir}/backup.git"])?
+        run(Git {}, ["clone", "-q", "${dir}/remote.git", "${dir}/bridge"])?
+        let b = Git { dir: "${dir}/bridge".clone() }
+        run(b, ["remote", "add", "backup", "${dir}/backup.git"])?
+        run(b, ["config", "user.name", "git-warden backup-guard"])?
+        run(b, ["config", "user.email", "backup-guard@localhost"])?
+        // protect + run via the subprocess wrapper
+        let _ = run_program("git-everref", ["-q", "-C", "${dir}/bridge", "add", "origin/main", "--remote", "backup"], "")?
+        let (out, _err, code) = run_program("git-everref", ["-q", "-C", "${dir}/bridge", "run", "--all"], "")?
+        assert code == 0
+        assert out.contains("[new]")
+        // the backup repo now carries everref's event-log refs
+        let refs = run(Git { dir: "${dir}/backup.git".clone() }, ["show-ref"])?
+        assert refs.contains("everref")
+    }
+}
