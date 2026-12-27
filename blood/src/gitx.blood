@@ -163,3 +163,21 @@ fn parse_i64_ascii(s: str, from: u64, to: u64) -> i64 {
     }
     n
 }
+
+/// MinMajor/MinMinor are the oldest git Git Warden supports.
+pub const MinMajor: i64 = 2
+pub const MinMinor: i64 = 42
+
+/// check_git_version is the git part of both guards' preflight: git must be at
+/// least 2.42. Returns (major, minor).
+pub fn check_git_version() -> (i64, i64) needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+    let out = run(Git {}, ["version"])?
+    let (maj, min) = match parse_git_version(out.trim()) {
+        .Some(v) => v
+        .None => fail ConfigError { message: "git version: unexpected output \"${out.trim()}\"" }
+    }
+    if maj < MinMajor || (maj == MinMajor && min < MinMinor) {
+        fail ConfigError { message: "git ${maj}.${min} is too old: Git Warden needs ${MinMajor}.${MinMinor} or newer" }
+    }
+    (maj, min)
+}

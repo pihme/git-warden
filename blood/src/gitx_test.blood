@@ -51,3 +51,14 @@ test "run_input feeds stdin to git cat-file --batch" {
         assert out.contains("commit")
     }
 }
+
+test "check_git_version fails closed below 2.42" {
+    provide { std.sys.Host } {
+        // this machine ships git 2.39.5, below the 2.42 floor: the check must fail.
+        let refused = try {
+            check_git_version()?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+}
