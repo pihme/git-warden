@@ -30,3 +30,16 @@ test "tail_text keeps the last bytes" {
 test "last_lines keeps the last n lines" {
     assert last_lines("a\nb\nc\n", 2) == "b\nc"
 }
+
+test "quote_commits bounds the quoted commits" {
+    assert quote_commits([]).is_none()
+    let cs = [Commit { oid: "a", message: "short message\n" }]
+    match quote_commits(cs) {
+        .Some(u) => {
+            assert u.note.contains("Unverified quote")
+            assert u.commits.len() == 1
+            assert u.commits[0].sha == "a"
+        }
+        .None => assert false
+    }
+}
