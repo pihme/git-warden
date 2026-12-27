@@ -1,0 +1,37 @@
+namespace warden
+
+/// bundle_refs filters the refs a bundle stores (non-delete, non-noop).
+pub fn bundle_refs(refs: [RefDelta]) -> Vec<RefDelta> {
+    let out = Vec.new()
+    for rd in refs {
+        if rd.kind != Kind.Delete && rd.kind != Kind.Noop { out.push(rd.clone()) }
+    }
+    out
+}
+
+/// abs_under resolves p against base when p is relative.
+pub fn abs_under(base: str, p: str) -> str {
+    if p == "" || p.starts_with("/") { return p.clone() }
+    std.path.join(base.clone(), p)
+}
+
+/// write_bundle stores the pushed refs (and their objects, excluding the
+/// remote oids) as a git bundle at out. The quarantine/alternates dance of the
+/// hook environment is out of scope; here the repo already has the objects.
+pub fn write_bundle(g: Git, out: str, refs: [RefDelta], remote_oids: [str]) -> () needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    for rd in refs {
+        run(g, ["update-ref", rd.ref_name.clone(), rd.new_oid.clone()])?
+    }
+    let args = Vec.new()
+    args.push("bundle")
+    args.push("create")
+    args.push("--quiet")
+    args.push(out.clone())
+    for rd in refs { args.push(rd.ref_name.clone()) }
+    if remote_oids.len() > 0 {
+        args.push("--not")
+        for o in remote_oids { args.push(o.clone()) }
+    }
+    run(g, args.view_of())?
+    ()
+}

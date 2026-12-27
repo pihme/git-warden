@@ -1,0 +1,36 @@
+namespace warden
+
+test "bundle_refs drops deletes and noops" {
+    let refs = [
+        RefDelta { ref_name: "refs/heads/main", kind: Kind.Create },
+        RefDelta { ref_name: "refs/heads/old", kind: Kind.Delete },
+        RefDelta { ref_name: "refs/heads/same", kind: Kind.Noop },
+    ]
+    let kept = bundle_refs(refs)
+    assert kept.len() == 1
+    assert kept[0].ref_name == "refs/heads/main"
+}
+
+test "abs_under resolves relative paths" {
+    assert abs_under("/base", "/abs") == "/abs"
+    assert abs_under("/base", "rel") == "/base/rel"
+    assert abs_under("/base", "") == ""
+}
+
+test "write_bundle stores a pushed ref" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bundle")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        std.sys.write_text("${dir}/f.txt", "hello\n")?
+        run(g, ["add", "f.txt"])?
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "c1"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let out = "${dir}/out.bundle"
+        write_bundle(g, out.clone(), [RefDelta { ref_name: "refs/heads/main", new_oid: oid.clone(), kind: Kind.Create }], [])?
+        let heads = run(g, ["bundle", "list-heads", out.clone()])?
+        assert heads.contains(oid.clone())
+    }
+}
