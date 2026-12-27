@@ -97,6 +97,34 @@ pub fn lines(g: Git, args: [str]) -> Vec<str> needs { std.sys.Process } fails { 
     split_lines(run(g, args)?)
 }
 
+/// run_input runs git with stdin and returns stdout, or a GitError on a
+/// non-zero exit.
+pub fn run_input(g: Git, args: [str], stdin: str) -> str needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let child = std.sys.spawn_stdin(build_command(g, args))?
+    let payload = std.bytes.of_str(stdin)
+    let werr: Option<std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut child, payload.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    std.sys.PipeChild.close_stdin(mut child)
+    match werr {
+        .Some(e) => {
+            std.sys.PipeChild.abort(move child)
+            fail e
+        }
+        .None => {}
+    }
+    let out = std.sys.PipeChild.close(move child)?
+    match out.status {
+        std.sys.Exit.Code { code } if code != 0 => fail GitError {
+            args: std.text.join(args.to_vec(), " "),
+            stderr: out.stderr,
+            exit_code: code.to_i64()
+        }
+        _ => out.stdout
+    }
+}
+
 /// parse_git_version parses "git version 2.47.3" (and vendor suffixes).
 pub fn parse_git_version(s: str) -> Option<(i64, i64)> {
     let prefix = "git version "

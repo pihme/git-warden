@@ -36,3 +36,16 @@ test "run git version through the subprocess wrapper" {
         assert min >= 0
     }
 }
+
+test "run_input feeds stdin to git cat-file --batch" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/opencode/runinput-test"
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "c1"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let out = run_input(g, ["cat-file", "--batch"], "${oid}\n")?
+        assert out.starts_with(oid.clone())
+        assert out.contains("commit")
+    }
+}
