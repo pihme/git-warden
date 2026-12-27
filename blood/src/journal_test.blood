@@ -1,0 +1,62 @@
+namespace warden
+
+test "streak_active detects a streak after the last reset" {
+    let entries = [
+        Entry { repo: "r", event: EventPush, verdict: "yellow" },
+        Entry { repo: "r", event: EventStreak },
+    ]
+    assert streak_active(entries, "r")
+    assert !streak_active([Entry { repo: "r", event: EventPush, verdict: "yellow" }], "r")
+}
+
+test "yellow_count counts yellow pushes since reset within window" {
+    let entries = [
+        Entry { repo: "r", event: EventReset },
+        Entry { repo: "r", event: EventPush, verdict: "yellow", time: 100 },
+        Entry { repo: "r", event: EventPush, verdict: "yellow", time: 200 },
+        Entry { repo: "r", event: EventPush, verdict: "red", time: 300 },
+    ]
+    assert yellow_count(entries, "r", 300, 150) == 1
+}
+
+test "push_count counts by agent within window" {
+    let entries = [
+        Entry { event: EventPush, agent: "a", time: 100 },
+        Entry { event: EventPush, agent: "a", time: 200 },
+        Entry { event: EventPush, agent: "b", time: 250 },
+    ]
+    assert push_count(entries, "a", 300, 150) == 1
+}
+
+test "open_approval closes on a forwarded push" {
+    let approved = [
+        Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa" },
+        Entry { repo: "r", event: EventPush, forwarded: true, approved: [RefSHA { ref_name: "refs/heads/main", sha: "aaa" }] },
+    ]
+    assert !open_approval(approved, "r", "refs/heads/main", "aaa")
+    assert open_approval([Entry { repo: "r", event: EventApprove, ref_name: "refs/heads/main", sha: "aaa" }], "r", "refs/heads/main", "aaa")
+}
+
+test "find_rejected returns the matching SHA or empty on ambiguity" {
+    let u = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0000" }
+    let entries = [
+        Entry { repo: "r", event: EventPush, updates: [u], forwarded: false },
+    ]
+    let (me, full) = find_rejected(entries, "r", "refs/heads/main", "dead")
+    assert full == "deadbeef0000"
+    assert me.is_some()
+    assert !ambiguous_rejected_prefix(entries, "r", "refs/heads/main", "dead")
+}
+
+test "find_rejected is ambiguous when two SHAs share a prefix" {
+    let u1 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0001" }
+    let u2 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0002" }
+    let entries = [
+        Entry { repo: "r", event: EventPush, updates: [u1], forwarded: false },
+        Entry { repo: "r", event: EventPush, updates: [u2], forwarded: false },
+    ]
+    let (me, full) = find_rejected(entries, "r", "refs/heads/main", "dead")
+    assert full == ""
+    assert me.is_none()
+    assert ambiguous_rejected_prefix(entries, "r", "refs/heads/main", "dead")
+}

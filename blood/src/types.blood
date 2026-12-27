@@ -74,6 +74,15 @@ pub struct RefDelta {
     pub new_bytes: i64 = 0
 }
 
+/// Update is one ref update of a push (the standalone form the journal stores).
+pub struct Update {
+    pub ref_name: str = ""
+    pub old_oid: str = ""
+    pub new_oid: str = ""
+    pub agent_old: str = ""
+    pub kind: Kind = Kind.Noop
+}
+
 pub fn is_branch(rd: RefDelta) -> bool { rd.ref_name.starts_with("refs/heads/") }
 
 pub fn is_tag(rd: RefDelta) -> bool { rd.ref_name.starts_with("refs/tags/") }
