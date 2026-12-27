@@ -1,0 +1,32 @@
+namespace warden
+
+test "parse_everref_version extracts the version" {
+    assert parse_everref_version("everref version v1.0.0\n") == "v1.0.0"
+    assert parse_everref_version("everref version 1.4.2") == "1.4.2"
+    assert parse_everref_version("something else") == ""
+}
+
+test "major_version reads the major component" {
+    let m1 = major_version("v1.2.3") ?? -1
+    assert m1 == 1
+    let m2 = major_version("2.45.0") ?? -1
+    assert m2 == 2
+    let m3 = major_version("3") ?? -1
+    assert m3 == 3
+    assert major_version("dev").is_none()
+}
+
+test "truncate cuts at a rune boundary" {
+    assert truncate("short", 100) == "short"
+    assert truncate("hello world", 5) == "hello…"
+    assert truncate("café", 3) == "caf…"
+}
+
+test "tail_text keeps the last bytes" {
+    assert tail_text("hello", 100) == "hello"
+    assert tail_text("hello", 3) == "…llo"
+}
+
+test "last_lines keeps the last n lines" {
+    assert last_lines("a\nb\nc\n", 2) == "b\nc"
+}

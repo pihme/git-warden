@@ -1,0 +1,54 @@
+namespace warden
+
+/// Exit codes documented by git-everref.
+pub const EverrefOK: i64 = 0
+pub const EverrefRefError: i64 = 1
+pub const EverrefUsage: i64 = 2
+
+/// truncate cuts s to n characters at a rune boundary, appending "…".
+pub fn truncate(s: str, n: i64) -> str {
+    if s.len() <= n.to_u64() { return s.clone() }
+    let cut = s.floor_char_boundary(n.to_u64())
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
+}
+
+/// tail_text keeps the last n bytes of s with a leading "…".
+pub fn tail_text(s: str, n: i64) -> str {
+    if s.len() <= n.to_u64() { return s.clone() }
+    let j = s.len() - n.to_u64()
+    while j < s.len() && !s.is_char_boundary(j) { j = j + 1 }
+    let out = "…".clone()
+    out.push(s[j..].clone())
+    out
+}
+
+/// parse_everref_version takes "everref version v1.0.0" and returns "v1.0.0".
+pub fn parse_everref_version(out: str) -> str {
+    let line = cut_once(out.trim(), "\n").0
+    let f = fields(line)
+    if f.len() < 3 || f[1] != "version" { return "" }
+    f[f.len() - 1].clone()
+}
+
+/// major_version returns the major version of "v1.2.3", "1.2.3", "1" and the
+/// like.
+pub fn major_version(v: str) -> Option<i64> {
+    let s = if v.starts_with("v") { v[1..].clone() } else { v.clone() }
+    let i: u64 = 0
+    while i < s.len() && is_ascii_digit(s.byte(i)) { i = i + 1 }
+    if i == 0 { return .None }
+    try { .Some(std.num.parse_i64(s[0..i].clone())?) } catch { _ => .None }
+}
+
+/// last_lines keeps the last n lines of s.
+pub fn last_lines(s: str, n: i64) -> str {
+    let trimmed = s.trim()
+    let lines = trimmed.split("\n")
+    if lines.len() > n.to_u64() {
+        let tail = lines.slice(lines.len() - n.to_u64(), lines.len())
+        return std.text.join(tail, "\n")
+    }
+    std.text.join(lines, "\n")
+}
