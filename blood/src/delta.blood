@@ -1,0 +1,124 @@
+namespace warden
+
+/// find_opt wraps str.find's NotFound failure as an Option.
+fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { _ => .None }
+}
+
+/// cut_once splits s at the first occurrence of sep.
+fn cut_once(s: str, sep: str) -> (str, str) {
+    match find_opt(s, sep) {
+        .Some(i) => (s[0..i].clone(), s[i + sep.len()..].clone())
+        .None => (s.clone(), "")
+    }
+}
+
+/// last_index_of returns the last index of byte ch, or -1.
+fn last_index_of(s: str, ch: u8) -> i64 {
+    let n = s.len()
+    let i = n
+    while i > 0 {
+        i = i - 1
+        if s.byte(i) == ch { return i.to_i64() }
+    }
+    -1
+}
+
+/// ident_time parses the timestamp of "Name <email> 1700000000 +0100".
+pub fn ident_time(ident: str) -> i64 fails { ConfigError } {
+    let i = last_index_of(ident, 62)
+    if i < 0 { fail ConfigError { message: "malformed ident" } }
+    let rest = ident[(i + 1).to_u64()..]
+    let trimmed = rest.trim()
+    let ts = match find_opt(trimmed, " ") {
+        .Some(_) => cut_once(trimmed, " ").0
+        .None => trimmed.clone()
+    }
+    if ts == "" { fail ConfigError { message: "missing timestamp" } }
+    try { std.num.parse_i64(ts)? }
+    catch { _ => fail ConfigError { message: "bad timestamp" } }
+}
+
+/// parse_commit parses a raw commit object into a Commit.
+pub fn parse_commit(oid: str, raw: str) -> Commit fails { ConfigError } {
+    let c = Commit { oid: oid.clone() }
+    let (head, msg) = cut_once(raw, "\n\n")
+    c.message = msg
+    for l in head.split("\n") {
+        let (key, val) = cut_once(l, " ")
+        match key {
+            "parent" => c.parents.push(val)
+            "author" => c.author = ident_time(val)?
+            "committer" => c.committer = ident_time(val)?
+            "gpgsig" => c.signed = true
+            "gpgsig-sha256" => c.signed = true
+            _ => {}
+        }
+    }
+    c
+}
+
+/// remote_oids returns the sorted unique oids of heads and tags in remote.
+pub fn remote_oids(remote: Map<str, str>) -> Vec<str> {
+    let seen = Set.new()
+    let out = Vec.new()
+    for (name, oid) in remote.entries() {
+        if (name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) && !seen.contains(oid.clone()) {
+            seen.insert(oid.clone())
+            out.push(oid.clone())
+        }
+    }
+    out.sort_by { (a, b) -> Ordering => a.cmp(b) }
+    out
+}
+
+/// rev_input is rev-list --stdin input for "<include...> --not <exclude...>".
+pub fn rev_input(include: [str], exclude: [str]) -> str {
+    let out = "".clone()
+    for o in include { out.push(o); out.push("\n") }
+    if exclude.len() > 0 {
+        out.push("--not\n")
+        for o in exclude { out.push(o); out.push("\n") }
+    }
+    out
+}
+
+/// old_line_count counts lines the way a mass-deletion share does: a trailing
+/// partial line counts as one.
+pub fn old_line_count(data: str) -> i64 {
+    let n: i64 = 0
+    for b in std.bytes.of_str(data) {
+        if b == 10 { n = n + 1 }
+    }
+    if data.len() > 0 && data.byte(data.len() - 1) != 10 { n = n + 1 }
+    n
+}
+
+/// hunk_start returns the first new line number of "@@ -a,b +c,d @@".
+pub fn hunk_start(h: str) -> i64 {
+    let i = match find_opt(h, " +") { .Some(i) => i, .None => return 0 }
+    let s = h[i + 2..]
+    let j = match find_opt(s, " ") { .Some(j) => j, .None => s.len() }
+    let s2 = s[0..j]
+    let j2 = match find_opt(s2, ",") { .Some(j) => j, .None => s2.len() }
+    try { std.num.parse_i64(s2[0..j2].clone())? } catch { _ => 0 }
+}
+
+/// diff_header_path extracts the path from a git diff "+++ …" / "--- …" payload.
+pub fn diff_header_path(p: str) -> str {
+    let p2 = match find_opt(p, "\t") {
+        .Some(i) => p[0..i].clone()
+        .None => p.clone()
+    }
+    let p3 = if p2.starts_with("\"") { unquote(p2) } else { p2 }
+    if p3 == "/dev/null" { return "" }
+    if p3.starts_with("a/") || p3.starts_with("b/") { return p3[2..].clone() }
+    p3
+}
+
+fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}

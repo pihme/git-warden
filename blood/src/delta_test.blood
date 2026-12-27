@@ -1,0 +1,50 @@
+namespace warden
+
+test "ident_time parses a committer ident" {
+    assert ident_time("Agent <a@b.c> 1700000000 +0100")? == 1700000000
+}
+
+test "parse_commit reads parents, author, committer, signature" {
+    let raw = "tree abc\nparent def\nparent ghi\nauthor A <a@b.c> 1700000000 +0000\ncommitter C <c@d.c> 1700000100 +0000\ngpgsig -----BEGIN\n\nmessage body\n"
+    let c = parse_commit("deadbeef", raw)?
+    assert c.oid == "deadbeef"
+    assert c.parents.len() == 2
+    assert c.parents[0] == "def"
+    assert c.author == 1700000000
+    assert c.committer == 1700000100
+    assert c.signed
+    assert c.message == "message body\n"
+}
+
+test "remote_oids returns sorted unique head/tag oids" {
+    let m = Map.new<str, str>()
+    m.insert("refs/heads/main", "bbb")
+    m.insert("refs/tags/v1", "aaa")
+    m.insert("refs/heads/dev", "bbb")
+    m.insert("refs/notes/x", "ccc")
+    let oids = remote_oids(m)
+    assert oids.len() == 2
+    assert oids[0] == "aaa"
+    assert oids[1] == "bbb"
+}
+
+test "rev_input emits include and --not exclude" {
+    assert rev_input(["a"], []) == "a\n"
+    assert rev_input(["a"], ["b"]) == "a\n--not\nb\n"
+}
+
+test "old_line_count counts a trailing partial line" {
+    assert old_line_count("a\nb\n") == 2
+    assert old_line_count("a\nb") == 2
+    assert old_line_count("") == 0
+}
+
+test "hunk_start reads the new line number" {
+    assert hunk_start("@@ -10,2 +20,3 @@") == 20
+}
+
+test "diff_header_path strips prefixes and timestamps" {
+    assert diff_header_path("b/src/a.go") == "src/a.go"
+    assert diff_header_path("b/a.txt\t2024-01-01") == "a.txt"
+    assert diff_header_path("/dev/null") == ""
+}
