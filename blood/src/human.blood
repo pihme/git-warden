@@ -1,0 +1,61 @@
+namespace warden
+
+/// is_hex_sha reports whether sha is 4-64 lowercase hex digits.
+pub fn is_hex_sha(sha: str) -> bool {
+    if sha.len() < 4 || sha.len() > 64 { return false }
+    for b in std.bytes.of_str(sha) {
+        if !is_hex(b) { return false }
+    }
+    true
+}
+
+/// normalize_ref prefixes refs/heads/ when the ref is given without a refs/
+/// namespace.
+pub fn normalize_ref(ref_name: str) -> str {
+    if ref_name.starts_with("refs/") { ref_name.clone() } else { "refs/heads/${ref_name}".clone() }
+}
+
+/// approve_entry builds the journal entry for a human approval of ref at sha in
+/// repo. It finds the rejected push, records its lease (old OID) and the rule
+/// IDs it was rejected for, or fails when the SHA is ambiguous or unknown.
+pub fn approve_entry(entries: [Entry], repo: str, ref_name: str, sha: str, by: str, now: i64) -> Entry fails { ConfigError } {
+    let ref_norm = normalize_ref(ref_name.clone())
+    let sha_norm = std.text.ascii_lower_str(sha.clone())
+    if !is_hex_sha(sha_norm.clone()) {
+        fail ConfigError { message: "not a SHA: ${sha}" }
+    }
+    let e = Entry { time: now, event: EventApprove.clone(), repo: repo.clone(), ref_name: ref_norm.clone(), by: by.clone() }
+    let (push, full) = find_rejected(entries, repo.clone(), ref_norm.clone(), sha_norm.clone())
+    match push {
+        .Some(p) => {
+            e.sha = full.clone()
+            e.push = p.id.clone()
+            for u in p.updates {
+                if u.ref_name == ref_norm && u.new_oid == full {
+                    e.old_oid = u.old_oid.clone()
+                    break
+                }
+            }
+            let seen = Set.new()
+            for f in p.findings {
+                if !seen.contains(f.rule.clone()) {
+                    seen.insert(f.rule.clone())
+                    e.rules.push(f.rule.clone())
+                }
+            }
+            e.rules.sort_by { (a, b) -> Ordering => a.cmp(b) }
+            e
+        }
+        .None => {
+            if ambiguous_rejected_prefix(entries, repo.clone(), ref_norm.clone(), sha_norm.clone()) {
+                fail ConfigError { message: "ambiguous SHA prefix ${sha} for ${ref_norm}; give more digits" }
+            }
+            if sha_norm.len() == 40 || sha_norm.len() == 64 {
+                e.sha = sha_norm.clone()
+                e
+            } else {
+                fail ConfigError { message: "no rejected push of ${sha_norm} to ${ref_norm} found; give the full SHA" }
+            }
+        }
+    }
+}

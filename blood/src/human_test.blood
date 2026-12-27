@@ -1,0 +1,55 @@
+namespace warden
+
+test "approve_entry records the lease and rules from the rejected push" {
+    let u = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0000", old_oid: "bbb" }
+    let entries = [
+        Entry {
+            id: "p1",
+            repo: "r",
+            event: EventPush,
+            forwarded: false,
+            updates: [u],
+            findings: [Finding { rule: "PATH-RED" }, Finding { rule: "PATH-RED" }, Finding { rule: "MODE-EXEC" }],
+        },
+    ]
+    let e = approve_entry(entries, "r", "main", "deadbeef", "bob", 100)?
+    assert e.sha == "deadbeef0000"
+    assert e.push == "p1"
+    assert e.old_oid == "bbb"
+    assert e.rules.len() == 2
+    assert e.rules[0] == "MODE-EXEC"
+    assert e.rules[1] == "PATH-RED"
+}
+
+test "approve_entry rejects a short ambiguous prefix" {
+    let u1 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0001" }
+    let u2 = Update { ref_name: "refs/heads/main", new_oid: "deadbeef0002" }
+    let entries = [
+        Entry { repo: "r", event: EventPush, updates: [u1], forwarded: false },
+        Entry { repo: "r", event: EventPush, updates: [u2], forwarded: false },
+    ]
+    let refused = try {
+        approve_entry(entries, "r", "main", "dead", "bob", 100)?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "approve_entry rejects a non-sha" {
+    let refused = try {
+        approve_entry([], "r", "main", "nothex", "bob", 100)?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "approve_entry accepts a full sha with no matching push" {
+    let e = approve_entry([], "r", "main", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "bob", 100)?
+    assert e.sha == "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+    assert e.push == ""
+}
+
+test "normalize_ref prefixes a bare branch name" {
+    assert normalize_ref("main") == "refs/heads/main"
+    assert normalize_ref("refs/tags/v1") == "refs/tags/v1"
+}
