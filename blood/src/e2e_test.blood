@@ -1,0 +1,28 @@
+namespace warden
+
+test "normalize then evaluate detects an invisible character (end to end)" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/opencode/e2e-test"
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        std.sys.write_text("${dir}/a.txt", "hello\u{200B}world\n")?
+        run(g, ["add", "a.txt"])?
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "add a.txt"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let updates = [Update { ref_name: "refs/heads/main", new_oid: oid.clone() }]
+        let remote = Map.new<str, str>()
+        let d = normalize(g, updates, remote, 0)?
+        assert d.refs.len() == 1
+        assert d.refs[0].kind == Kind.Create
+        assert d.refs[0].files.len() == 1
+        assert d.refs[0].commits.len() == 1
+        let cfg = load_merged("agent:\n  name: t\n", "", "")?
+        let res = evaluate(cfg, d)?
+        let found: bool = false
+        for f in res.findings {
+            if f.rule == "CONTENT-INVISIBLE" { found = true }
+        }
+        assert found
+        assert verdict(res.findings.view_of()) == Color.Red
+    }
+}

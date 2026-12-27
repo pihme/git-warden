@@ -335,3 +335,99 @@ pub fn batch_commits(g: Git, oids: [str]) -> Vec<Commit> needs { std.sys.Process
     }
     res
 }
+
+/// diff_files runs diff-tree --raw and --numstat with rename detection.
+pub fn diff_files(g: Git, base: str, head: str) -> Vec<FileChange> needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+    let raw = run(g, ["diff-tree", "-r", "-z", "-M", "--no-commit-id", "--raw", "--no-abbrev", base.clone(), head.clone()])?
+    let files = parse_raw(raw)?
+    let num = run(g, ["diff-tree", "-r", "-z", "-M", "--no-commit-id", "--numstat", base.clone(), head.clone()])?
+    let stats = parse_numstat(num)?
+    for i in 0..files.len() {
+        let s = match stats.lookup(files[i].path.clone()) {
+            .Some(s) => s
+            .None => fail ConfigError { message: "diff-tree: numstat missing for \"${files[i].path}\"" }
+        }
+        files[i].added = s.added
+        files[i].deleted = s.deleted
+        files[i].binary = s.binary
+    }
+    files
+}
+
+/// added_lines parses the -U0 patch of the cumulative diff.
+pub fn added_lines(g: Git, base: str, head: str) -> Map<str, Vec<Line>> needs { std.sys.Process } fails { GitError, std.sys.IoError } {
+    let out = run(g, ["diff-tree", "-r", "-p", "-M", "-U0", "--no-commit-id", "--no-color",
+        "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base.clone(), head.clone()])?
+    let res = Map.new<str, Vec<Line>>()
+    let path: str = "".clone()
+    let no: i64 = 0
+    let in_header: bool = false
+    for l in out.split("\n") {
+        if l.starts_with("diff --git ") {
+            path = ""
+            in_header = true
+        } else if in_header && l.starts_with("+++ ") {
+            path = diff_header_path(l[4..].clone())
+        } else if l.starts_with("@@ ") {
+            in_header = false
+            no = hunk_start(l.clone())
+        } else if in_header {
+            // skip
+        } else if l.starts_with("+") {
+            if path != "" {
+                let line = Line { no: no, text: l[1..].clone() }
+                let v = match res.lookup(path.clone()) {
+                    .Some(v) => v
+                    .None => Vec.new()
+                }
+                v.push(line)
+                res.insert(path.clone(), v)
+            }
+            no = no + 1
+        }
+    }
+    res
+}
+
+/// normalize computes a Delta for a set of updates against the remote state.
+pub fn normalize(g: Git, updates: [Update], remote: Map<str, str>, now: i64) -> Delta needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+    let d = Delta { remote: remote.clone(), now: now }
+    for u in updates {
+        let old = match remote.lookup(u.ref_name.clone()) {
+            .Some(o) => o
+            .None => ZeroOID.clone()
+        }
+        let is_tag = u.ref_name.starts_with("refs/tags/")
+        let kind = ref_kind(g, u.new_oid.clone(), old.clone(), is_tag)?
+        let rd = RefDelta { ref_name: u.ref_name.clone(), new_oid: u.new_oid.clone(), old_oid: old.clone(), kind: kind }
+        if kind == Kind.Delete || kind == Kind.Noop {
+            d.refs.push(rd)
+            continue
+        }
+        let new_commit = peel(g, u.new_oid.clone())?
+        rd.new_commit = new_commit.clone()
+        // base: merge-base for non-ff, old for ff, empty tree for create
+        let base = if kind == Kind.NonFF || kind == Kind.TagMove {
+            merge_base(g, old.clone(), new_commit.clone())?
+        } else if kind == Kind.FF {
+            old.clone()
+        } else {
+            EmptyTree.clone()
+        }
+        rd.base = base.clone()
+        rd.files = diff_files(g, base.clone(), new_commit.clone())?
+        // added lines
+        let added = added_lines(g, base.clone(), new_commit.clone())?
+        for i in 0..rd.files.len() {
+            rd.files[i].lines = match added.lookup(rd.files[i].path.clone()) {
+                .Some(v) => v
+                .None => []
+            }
+        }
+        // new commits
+        let oids = split_lines(run(g, ["rev-list", new_commit.clone()])?)
+        rd.commits = batch_commits(g, oids.view_of())?
+        d.refs.push(rd)
+    }
+    d
+}
