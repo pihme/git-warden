@@ -10,7 +10,7 @@ License: **PolyForm Noncommercial 1.0.0** (`LICENSE`). Source-available, not OSI
 
 ## How to work here
 
-- Reference environment: `nix/reference-env` is Go. `nix/git-tools` adds git and OpenSSH. `nix/scanners` adds the pinned gitleaks and git-everref and includes the other two: `nix develop ./nix/scanners -c go test ./...`. The root `flake.nix` is the package users install. sshd's privilege-separation account is a host user (`id sshd`), not a package in the shell. The root `flake.lock` and each `flake.lock` under `nix/` are committed. Dependabot bumps `nix/reference-env/flake.lock` as `fix(deps):` and the root, `nix/git-tools` and `nix/scanners` locks together as `chore(deps):` (see `.github/dependabot.yml`). `nix/reference-env/flake.lock` is a release input: CI builds the release binaries inside `nix/reference-env` with its Go toolchain, so it is a release path and its bump cuts a patch release.
+- Reference environment: `nix/reference-env` is Go. `nix/git-tools` adds git and OpenSSH. `nix/scanners` adds the pinned gitleaks and git-everref and includes the other two: `nix develop ./nix/scanners -c go test ./...`. The root `flake.nix` is the package users install. sshd's privilege-separation account is a host user (`id sshd`), not a package in the shell. The root `flake.lock` and each `flake.lock` under `nix/` are committed. Dependabot bumps `nix/reference-env/flake.lock` as `fix(deps):` and the root, `nix/git-tools` and `nix/scanners` locks together as `chore(deps):` (see `.github/dependabot.yml`). `nix/reference-env/flake.lock` is a release input: CI builds the release binaries inside `nix/reference-env` with its Go toolchain, so it is a release path and its bump cuts a patch release. `-c` takes a single executable, so use `bash -c '...'` for shell syntax.
 Go 1.24 (`go.mod`), one runtime dependency (`gopkg.in/yaml.v3`) and one test-only dependency (`pgregory.net/rapid`, behind `//go:build fuzz`). At runtime: `git` 2.42+, `gitleaks` 8.x (Push Guard, if `CONTENT-SECRET` is enabled, the default) and `git-everref` v1.0.0 (Backup Guard). Both external programs are prerequisites on the host; nothing in Git Warden downloads them at runtime (`scripts/install-everref.sh` is an optional, pinned installer).
 
 - `cmd/push-guard/`: the binary (subcommands `serve`, `pre-receive`, `approve`, `reset-streak`, `check-config`, `replay`, `version`) and the end-to-end tests.
@@ -56,6 +56,12 @@ Tests cover the config merge, every rule against real temporary repos, the journ
 - **Never force-push** or rewrite pushed history; do not delete tags.
 - **No comments, reviews, label changes, closes or merges on other people's issues and PRs** unless the maintainer asked for it in the session. Exception: Dependabot PRs (see below). Opening issues for your own findings and closing them with your own commits (`Closes #n`) is fine.
 - **Never write the skip-CI token** (the word `skip` and `ci` in square brackets, or any of its variants) in a commit message, not even quoted or explained: GitHub then skips CI for that push and no release is cut. Only `release.py` puts it in its own release commits.
+
+### Verify before claiming
+
+- Run the command and cite its actual output; do not infer a result from reading code. For a bug fix, check that the test fails without the fix. State explicitly what could not be verified instead of implying it passed.
+- After any push, run `git rev-list --count origin/<branch>..HEAD` and report the branch as pushed only when it prints `0`.
+- Before `git reset --hard` or `git rebase`, record `git rev-parse HEAD`, so committed work is not lost.
 
 ### Versions and releases
 
