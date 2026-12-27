@@ -1,0 +1,42 @@
+namespace warden
+
+/// Messages the agent sees.
+pub const MsgInternal: str = "internal error, try again later"
+pub const MsgRateLimited: str = "rate limited, try later"
+pub const MsgUnknownRepo: str = "rejected: unknown repo"
+pub const MsgRemoteMoved: str = "Remote moved since approval"
+
+/// msg_waiting is the whole response to a red push.
+pub fn msg_waiting(id: str) -> str { "rejected: waiting for a human (push ${id})" }
+
+/// parse_updates reads "old new ref" lines of the pre-receive hook.
+pub fn parse_updates(input: str) -> Vec<Update> fails { ConfigError } {
+    let out = Vec.new()
+    for line in input.split("\n") {
+        let f = fields(line.clone())
+        if f.len() == 0 { continue }
+        if f.len() != 3 {
+            fail ConfigError { message: "malformed pre-receive line \"${line}\"" }
+        }
+        out.push(Update { agent_old: f[0].clone(), new_oid: f[1].clone(), ref_name: f[2].clone() })
+    }
+    out
+}
+
+/// short_sha truncates a SHA to 12 characters.
+pub fn short_sha(s: str) -> str {
+    if s.len() > 12 { s[0..12].clone() } else { s.clone() }
+}
+
+/// missing_objects reports which of the oids the local repo does not have.
+pub fn missing_objects(g: Git, oids: [str]) -> Vec<str> needs { std.sys.Process } fails { GitError, std.sys.IoError, ConfigError } {
+    let missing = Vec.new()
+    if oids.len() == 0 { return missing }
+    let out = run_input(g, ["cat-file", "--batch-check=%(objectname)"], join_lines(oids.to_vec()))?
+    for l in split_lines(out) {
+        if l.ends_with(" missing") {
+            missing.push(l[0..l.len() - 8].clone())
+        }
+    }
+    missing
+}

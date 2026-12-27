@@ -1,0 +1,38 @@
+namespace warden
+
+test "parse_updates reads old new ref lines" {
+    let ups = parse_updates("0000 aaa refs/heads/main\n0000 bbb refs/tags/v1\n")?
+    assert ups.len() == 2
+    assert ups[0].agent_old == "0000"
+    assert ups[0].new_oid == "aaa"
+    assert ups[0].ref_name == "refs/heads/main"
+    assert ups[1].ref_name == "refs/tags/v1"
+}
+
+test "parse_updates rejects a malformed line" {
+    let refused = try {
+        parse_updates("a b\n")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "msg_waiting embeds the id" {
+    assert msg_waiting("p1") == "rejected: waiting for a human (push p1)"
+}
+
+test "missing_objects reports absent oids" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("missing")?
+        let dir = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close(move td)?
+        run(Git {}, ["init", "--quiet", "-b", "main", dir.clone()])?
+        let g = Git { dir: dir.clone() }
+        run(g, ["-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-q", "-m", "c1"])?
+        let oid = line(g, ["rev-parse", "HEAD"])?
+        let absent = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        let missing = missing_objects(g, [oid.clone(), absent.clone()])?
+        assert missing.len() == 1
+        assert missing[0] == absent
+    }
+}
