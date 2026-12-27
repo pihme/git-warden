@@ -1,148 +1,118 @@
-# Blood port findings — the friction, in Java terms
+# Blood port findings — second pass (native Blood, not Go-in-Blood)
 
-Issue #95 asks whether Blood is a feasible alternative to Go for git-warden, and
-specifically whether its ownership/effects model pays off or just fights you.
-This explains the friction for a **Java** developer — each point says what it
-is, shows a real line from this port, and gives the Java equivalent.
+Issue #95 asks whether Blood is a feasible alternative to Go for git-warden,
+and where its ownership/effects model fights you. This is the **second pass**:
+after a faithful 1:1 port, I went back and rewrote where Blood lets you do
+better, then re-measured. Each section states the original finding, what the
+second pass changed, and the honest conclusion. Framed for a Java developer.
 
-The one-line framing up front: **Blood is much closer to Rust than to Java.**
-It drops the garbage collector and the single `Exception` hierarchy, and in
-exchange makes you declare, for every value and every parameter, who owns it
-and how it's used. That trade is real but, for this program, roughly break-even.
+## 1. The `.clone()` tax — revised
 
----
+**First pass claimed** "≈25% of the rules code is `.clone()` noise", and my
+first answer guessed "mostly inexperience, could cut 50–67%".
 
-## 1. No garbage collection — you track ownership by hand (the `.clone()` tax)
+**Second pass measured it.** I removed the avoidable clones and re-counted:
 
-Java: `String s = ...; a(s); b(s);` — you never think about who owns `s`.
+| | clones |
+|---|---|
+| First pass (faithful port) | 411 |
+| After borrowing subjects, `move` Findings, borrowing/moving config fields | 357 |
 
-Blood: passing a value **moves** it; the caller can't use it afterward. If two
-places need it, you clone explicitly. Reading a field off a borrowed struct and
-storing it is also a clone. So the logic files are littered with `.clone()`:
+So the *avoidable* part was **~13%**, not 50–67%. The rest is structural. The
+avoidable clones were exactly the naive ones:
 
-```blood
-// this one finding — in Java it's just `new Finding(rd.ref, p)`
-check(mut acc, cfg, "PATH-RED", p.clone(), matched,
-      Finding { ref_name: rd.ref_name.clone(), path: p.clone(), message: msg })
-```
+- `check(..., ref_name.clone(), ..., Finding { ref_name: ref_name.clone() })`
+  → pass `ref_name` (read-only arg needs no copy), keep the `Finding`'s own copy.
+- `let ff = f.clone(); ff.rule = ...` → take `f` by `move`, compute the dedup
+  key *before* mutating it.
+- `is_allowed(res.clone(), rule.clone(), ...)` → `res`/`rule` are read-only;
+  the `res.clone()` was a deep copy of the whole result for nothing.
+- `check_remote(remote.clone(), ...)` + `Repo { remote: remote.clone() }` →
+  borrow for the check, `move` into the struct (last use).
 
-Roughly a quarter of `src/rules.blood` is `.clone()` noise that Go's value
-`string` (and Java's `String`) get for free.
-
-## 2. Every parameter is annotated: borrow, mutate, or take away
-
-Java: a method just takes an `Object o`; the caller decides nothing.
-
-Blood: each parameter is declared read-only (`x: T`), mutable (`mut x: T`), or
-"consumes it" (`move x: T`). The compiler rejects misuse with three different
-errors — `moved_read_param` ("you tried to take a value you only borrowed"),
-`view_escapes` ("a read-only handle outlives what it points at"), and
-`convention_mismatch` ("this argument is a view but the callee takes it by
-move"). And iterating a collection gives you **read-only** handles, so you
-can't hand an element off without cloning it or restyling the loop as a move.
+The **structural** clone that remains is genuine, not inexperience:
 
 ```blood
-for (k, v) in rr.limits.entries() {        // k, v are read-only views
-    out.limits.insert(k.clone(), v.clone())  // so you must clone to store them
-}
+Finding { ref_name: rd.ref_name.clone(), path: p.clone(), commit: c.oid.clone() }
 ```
 
-In Java this loop is `for (var e : map.entrySet()) out.put(e.getKey(), e.getValue())`.
+A `Finding` must *own* its strings (it's returned from `evaluate` and later
+serialized), but `rd`/`p`/`c` are views into a delta six rule functions share.
+"Share the delta across six passes AND return owned findings" = clone. Go has no
+such cost because strings are values; Java doesn't because of GC.
 
-## 3. Checked exceptions, but every error type is explicit and enforced
+Two honest corrections to my first answer:
+- **Runtime cost is near zero.** Refs and paths are short, so Blood's `str` is
+  stored inline (small-string optimization, 24 bytes); `.clone()` is a header
+  copy, not a heap alloc. The tax is *readability noise*, not performance.
+- **"More freedom" can remove the structural clone too, but it re-shapes the
+  code.** A single-pass `evaluate` that *consumes* the delta (`move`) would let
+  findings move strings instead of clone — but then six passes become one, or
+  findings hold `view str` and can't outlive the delta. That's a redesign, not a
+  cleanup, and it trades cloning for lifetime annotations.
 
-Java: `void m() throws IOException, SQLException` — and you can always widen to
-`throws Exception`.
+## 2. No `InputStream` / `OutputStream` — revised
 
-Blood: every function declares the exact set of error types it can fail with
-(`fails { ... }`). Calling a function that can fail `Malformed` from one that
-only declares `IoError` is a **compile error** — you either widen the `fails`
-clause or catch-and-convert. Signatures balloon:
+**First pass** said "no `io.Reader`/`io.Writer`; the biggest structural loss".
 
-```blood
-pub fn secret_scan(...) -> Vec<Leak> needs { std.sys.Process, std.sys.Fs }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad, ConfigError }
-```
+**Second pass checked the std.** Blood has **no `Reader`/`Writer` *trait***, but
+it does have concrete pieces: `std.io.StdinLineReader` (bounded line reads),
+`std.io.FdLineReader`, `std.io.StdoutWriter` (buffered), and `std.bytes.Bytes`
+(the native byte buffer). I rewrote `LimitBuffer`/`TailBuffer` on
+`std.bytes.Bytes` instead of `str`:
 
-Where Java has one `Exception`, Blood has a different error enum per package
-(`GitError`, `ConfigError`, `std.json.Bad`, …), and you must thread the exact
-union through every caller.
+- byte-precise like Go's `[]byte` (no `floor_char_boundary` dance), and
+- `Bytes.push_str` / `Bytes.to_str` keep the call sites clean.
 
-## 4. No `InputStream` / `OutputStream`
+The honest residual gap is narrower than I first said: there's no universal
+`Writer` *trait* to plug a bounded buffer into as a drop-in `cmd.Stdout`, so the
+"stream output into a bounded buffer" pattern is a plain function, not an
+interface. But for git-warden's needs (read the hook's stdin, write its stdout,
+cap subprocess output), the concrete readers/writers + `Bytes` suffice. The
+Go-code testability trick — pass an `io.Reader` that is *really* a string — maps
+to just passing a `str` in Blood, which is simpler but loses streaming (you read
+the whole input first; fine for git-warden's small inputs).
 
-Java: pipe a subprocess's output into a `ByteArrayOutputStream`, or implement
-`OutputStream` to keep only the last N bytes.
+## 3. Typed errors — no real fix exists
 
-Blood has no universal "thing you write bytes to" interface. The Go code is
-built on `io.Reader`/`io.Writer` (the hook's stdin/stdout, the bounded buffers
-that cap output at 1 MiB, notify's stdout). Porting those, I had to model
-"capture the output" as **"return the whole `String`"** instead of streaming
-into a bounded buffer. That's the biggest *structural* loss — the bounded-output
-buffers (`LimitBuffer`/`TailBuffer`) lost their streaming shape and became plain
-functions.
+Java: one `Exception` hierarchy, `throws` widenable to `throws Exception`.
+Blood: an exact `fails { … }` set per function, and a mismatch is a compile
+error. My port accumulated four error types plus std's, so signatures read
+`fails { std.sys.IoError, std.Malformed, std.json.Bad, ConfigError }`.
 
-## 5. No `ProcessBuilder` — and the process API is awkwardly split
+**"More freedom" here is a wash.** I could collapse my `ConfigError`/`EvalError`/
+`GitError` into one `WardenError` enum — but then every std call that fails
+`std.sys.IoError`/`std.Malformed`/`std.json.Bad` needs an explicit
+`try … catch { e => fail WardenError.Io(e) }` wrapper. You either *list* the
+types or *wrap* them; both are verbose. This is inherent to typed errors, not a
+porting artifact. (The one genuine win: a single enum's `catch` arms are more
+readable than a five-type `fails` clause, so for a *cleaner API* I'd unify —
+but it is not less code.)
 
-Java: `new ProcessBuilder("git", "status").start()`, read the streams,
-`waitFor()` returns the exit code.
+## 4. The things that stayed true after the second pass
 
-Blood: `std.sys.command()` + `std.sys.arg()` + `std.sys.in_dir()` +
-`std.sys.timeout()` + `std.sys.Process.run()`. Worse, "did the program exit
-non-zero?" is answered **two different ways** depending on which call you used:
-`Process.run` throws a `Nonzero` exception on exit ≠ 0, but the streaming
-variant (`PipeChild.close`) returns the exit code inside a struct. So I wrote:
+- **`view`/`move`/`mut` is still a trichotomy you never stop thinking about**,
+  and the compiler still rejects with three different errors. This is ownership,
+  and it does not go away with experience — only the *number* of mistakes drops.
+- **Linear types** (spawned process, temp dir, fd must be consumed on every
+  path) still force the fail-closed cleanup — and still caught my test-isolation
+  bug. Ceremony, but load-bearing.
+- **No `ProcessBuilder`**, and `Process.run` (throws `Nonzero`) vs
+  `PipeChild.close` (returns `Exit`) still answer "did it exit 1?" two ways.
+  A native `Proc` wrapper would unify this; I didn't build one because the two
+  call shapes (capture-all vs stream-stdin) genuinely differ.
+- **Papercuts**: `let mut` removed, `match` reserved, JSON field renames only
+  whole-struct.
 
-```blood
-try { std.sys.Process.run(cmd)?  /* exit 0 path */ }
-catch {
-    std.sys.Nonzero { output } => (output.stdout, output.stderr, exit_code(output.status))
-    _ => ?
-}
-```
+## Verdict — after writing native Blood
 
-## 6. "Must close" resources are compiler-enforced — even on error paths
-
-Java: `try (var p = processBuilder.start()) { ... }` auto-closes on any exit.
-
-Blood's equivalent ("linear types"): a spawned process, a temp dir, or a file
-handle **must** be consumed/closed on *every* path, including early returns.
-The `?` operator (Blood's version of "throw up the stack") would otherwise
-"leak" the resource, and the compiler refuses. So my stdin-to-git function
-needed an explicit "if the write failed, kill the child, *then* return the
-error" dance:
-
-```blood
-let werr = try { child.write_all(payload)?; .None } catch { e => .Some(e) }
-if werr.is_some() { child.abort() ; fail e }
-```
-
-It's safer (fail-closed cleanup is *forced* — this caught my test-isolation bug,
-where git tests used a fixed temp dir and leaked state), but it's more ceremony
-than try-with-resources.
-
-## 7. Papercuts / language churn
-
-`let mut` was removed (all `let`s are now mutable); integer/char literals
-sometimes need an explicit type; `match` is a reserved word (so the rule's
-match-list field is `match_pats`, not `match`); the JSON library can't rename
-individual fields — only whole-struct casing — so parsing gitleaks's PascalCase
-`RuleID` forced me to name my field `RuleID`, breaking the snake_case idiom.
-
----
-
-## The verdict for a Java developer
-
-Blood is feasible — this is ~3.9k lines of Blood and 99 passing tests, including
-driving the real `git`, `gitleaks`, and `git-everref` binaries. But it is a Rust-
-shaped language, not a Java-shaped one: you spend real, constant effort on
-`.clone()` calls, borrow/mutate/consume decisions, and explicit error-type
-unions — effort the GC and the single `Exception` hierarchy previously absorbed.
-
-For git-warden specifically — a program whose job is "run a subprocess, read
-its text, apply string rules, fail closed" — the trade is roughly **even**.
-The guarantees Blood buys (the compiler proves you closed the process and
-declared the filesystem access) are nice but not load-bearing here, while the
-ownership ceremony is a genuine tax. Blood would pull ahead on code that is
-lower-level or unsafe-adjacent, or where proving effects and bounds *is* the
-point. For this guard, Go remains the better fit — but a Blood rewrite is
-doable, and this port proves it.
+Feasible: yes — ~3.9k lines, 100 tests, driving real `git`/`gitleaks`/
+`git-everref`. The ownership/effects friction is **real but smaller and cheaper
+than my first pass made it sound**: the clone noise is mostly readability (short
+strings are inline), the `io` gap is filled by concrete readers/writers +
+`Bytes`, and the error verbosity has no free fix. For git-warden — an I/O-bound
+program whose work is "run a subprocess, read text, apply string rules, fail
+closed" — Go remains the better fit, but by a narrower margin than the first
+pass suggested: Blood costs you ongoing ownership bookkeeping, not a correctness
+or performance penalty. Blood would pull ahead where the guarantees (typed
+effects, linear cleanup, UTF-8 safety) are load-bearing rather than incidental.
