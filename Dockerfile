@@ -16,7 +16,7 @@
 #   git-everref     v1.0.0 via scripts/install-everref.sh (SHA-256 pinned there)
 
 # --- build: both binaries, static ------------------------------------------
-FROM golang:1.27-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS build
+FROM golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
@@ -28,7 +28,7 @@ RUN for bin in push-guard backup-guard; do \
     done
 
 # --- tools: gitleaks and git-everref, checksum-verified --------------------
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS tools
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -54,7 +54,7 @@ RUN set -eu; \
     sh /tmp/install-everref.sh /out
 
 # --- runtime ----------------------------------------------------------------
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG DEBIAN_FRONTEND=noninteractive
 # git (and git http-backend), ssh for SSH remotes, CA certificates for HTTPS.
 RUN apt-get update \
